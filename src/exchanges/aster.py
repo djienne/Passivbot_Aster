@@ -30,7 +30,9 @@ class AsterBot(Passivbot):
         super().__init__(config)
         self.id = "aster"
         self.quote = "USDT"
-        self.hedge_mode = False
+        # Aster supports dual-side (hedge) mode. The effective mode follows live.hedge_mode via
+        # _effective_hedge_mode(); see update_exchange_config() which reconciles it with the account.
+        self.hedge_mode = True
         self.live_trading_ready = True
         self._aster_multi_assets_mode: Optional[bool] = None
         self._aster_dual_side_position: Optional[bool] = None
@@ -148,6 +150,11 @@ class AsterBot(Passivbot):
     def _effective_hedge_mode(self) -> bool:
         return bool(self._config_hedge_mode and self.hedge_mode)
 
+    def _both_position_sides_enabled(self) -> bool:
+        long_on = float(self.bot_value("long", "total_wallet_exposure_limit") or 0.0) > 0.0
+        short_on = float(self.bot_value("short", "total_wallet_exposure_limit") or 0.0) > 0.0
+        return long_on and short_on
+
     def _raw_symbol_to_symbol(self, raw_symbol: str, raw: Optional[dict[str, Any]] = None) -> str:
         raw_symbol = str(raw_symbol or "").upper()
         if not raw_symbol:
@@ -181,16 +188,38 @@ class AsterBot(Passivbot):
             return "long" if side == "sell" else "short"
         return "long" if side == "buy" else "short"
 
+    @staticmethod
+    def _infer_position_side(
+        side: Any,
+        *,
+        position_side_hint: Any = "",
+        reduce_only: Any = None,
+        realized_pnl: Any = 0.0,
+    ) -> str:
+        """Single source of truth for a fill's position side, shared by the WS and REST paths so
+        they can never disagree. In hedge mode Aster sends an explicit LONG/SHORT and we use it.
+        In one-way mode (positionSide=BOTH/missing) we decide open-vs-close: a trade is a CLOSE
+        when it is reduce-only or realizes non-zero PnL. A buy that opens -> long / that closes ->
+        short; a sell that opens -> short / that closes -> long."""
+        ps = str(position_side_hint or "").lower()
+        if ps in {"long", "short"}:
+            return ps
+        side = str(side or "").lower()
+        is_close = _safe_bool(reduce_only, default=False) or _safe_float(realized_pnl) != 0.0
+        if side == "buy":
+            return "short" if is_close else "long"
+        return "long" if is_close else "short"
+
     def _normalize_trade_position_side(self, raw_trade: dict[str, Any], pnl: float) -> str:
-        raw_ps = str(raw_trade.get("positionSide") or "").lower()
-        if raw_ps in {"long", "short"}:
-            return raw_ps
         side = str(raw_trade.get("side") or "").lower()
         if not side:
             side = "buy" if _safe_bool(raw_trade.get("buyer"), default=False) else "sell"
-        if side == "buy":
-            return "long" if pnl == 0.0 else "short"
-        return "short" if pnl == 0.0 else "long"
+        return self._infer_position_side(
+            side,
+            position_side_hint=raw_trade.get("positionSide"),
+            reduce_only=raw_trade.get("reduceOnly", raw_trade.get("reduce_only")),
+            realized_pnl=pnl,
+        )
 
     def _target_multi_assets_mode(self) -> Optional[bool]:
         if self.aster_config.balance_mode == "single_asset":
@@ -205,10 +234,13 @@ class AsterBot(Passivbot):
         *,
         multi_assets_mode: bool,
     ) -> float:
+        # Passivbot's `balance` must be wallet balance EXCLUDING unrealized PnL, the same
+        # convention every other connector uses (e.g. Binance's totalCrossWalletBalance).
+        # `totalMarginBalance` = wallet + uPnL, and `availableBalance` is reduced by used margin;
+        # both swing with the market, which would distort wallet-exposure sizing and double-count
+        # uPnL in `equity = balance + upnl`. So neither is used here.
         assets = account.get("assets", []) if isinstance(account, dict) else []
         if not multi_assets_mode:
-            if account.get("totalMarginBalance") not in (None, ""):
-                return _safe_float(account.get("totalMarginBalance"))
             if account.get("totalCrossWalletBalance") not in (None, ""):
                 return _safe_float(account.get("totalCrossWalletBalance"))
             if account.get("totalWalletBalance") not in (None, ""):
@@ -216,16 +248,14 @@ class AsterBot(Passivbot):
             for asset in assets:
                 if str(asset.get("asset") or "").upper() == self.quote:
                     return _safe_float(
-                        asset.get("marginBalance")
-                        or asset.get("crossWalletBalance")
+                        asset.get("crossWalletBalance")
                         or asset.get("walletBalance")
-                        or asset.get("availableBalance")
                     )
             return 0.0
 
-        # In Aster multi-assets mode, collateral comes from the stable asset margin balances.
-        # Per-asset `availableBalance` may be duplicated across stables, so summing it can
-        # overcount badly. We sum margin/wallet balances for eligible stable collateral instead.
+        # In Aster multi-assets mode, collateral is the sum of stable-asset wallet balances.
+        # Sum cross/wallet balances (not marginBalance/availableBalance) so the total excludes
+        # uPnL and isn't over-counted across stables.
         total = 0.0
         for asset in assets:
             asset_name = str(asset.get("asset") or "").upper()
@@ -234,10 +264,8 @@ class AsterBot(Passivbot):
             if not _safe_bool(asset.get("marginAvailable"), default=True):
                 continue
             total += _safe_float(
-                asset.get("marginBalance")
-                or asset.get("crossWalletBalance")
+                asset.get("crossWalletBalance")
                 or asset.get("walletBalance")
-                or asset.get("availableBalance")
             )
         return total
 
@@ -309,12 +337,15 @@ class AsterBot(Passivbot):
         symbol = order["symbol"]
         qty = abs(float(order["qty"]))
         order_type = str(order.get("type", "limit")).lower()
+        reduce_only = _safe_bool(order.get("reduce_only"), default=False)
         if order_type == "market" and not self.live_value("market_orders_allowed"):
             return "market orders are disabled by config"
         min_qty = float(self.min_qtys.get(symbol, 0.0) or 0.0)
         if min_qty and qty < min_qty:
             return f"qty {qty} below min_qty {min_qty}"
-        if order_type != "market":
+        # Exchanges allow reduce-only orders below MIN_NOTIONAL so a small residual position can
+        # still be closed; only enforce min notional on opening orders.
+        if order_type != "market" and not reduce_only:
             price = float(order.get("price") or 0.0)
             min_cost = float(self.min_costs.get(symbol, 0.0) or 0.0)
             cost = qty * price * float(self.c_mults.get(symbol, 1.0) or 1.0)
@@ -439,6 +470,41 @@ class AsterBot(Passivbot):
         self._ws_positions_cache = [dict(x) for x in positions]
         self._ws_positions_cache_ts = time.monotonic()
 
+    def _merge_ws_positions(self, raw_positions: list[dict[str, Any]]) -> None:
+        # Aster ACCOUNT_UPDATE only carries the positions that CHANGED, not the full book, so we
+        # merge into the existing cache instead of replacing it (a replace would drop every other
+        # open symbol until the REST reconcile TTL expires). Keyed by (symbol, position_side); a
+        # zero `positionAmt` means that side was closed and is removed.
+        hedge = self._effective_hedge_mode()
+        merged: dict[tuple[str, str], dict] = {}
+        for pos in self._ws_positions_cache or []:
+            merged[(pos.get("symbol"), pos.get("position_side"))] = dict(pos)
+        for pos in raw_positions:
+            raw_symbol = str(pos.get("s") or pos.get("symbol") or "").upper()
+            symbol = self._raw_symbol_to_symbol(raw_symbol, pos)
+            if not symbol:
+                continue
+            amt = _safe_float(pos.get("pa") or pos.get("positionAmt"))
+            position_side = str(pos.get("ps") or pos.get("positionSide") or "").lower()
+            if position_side not in {"long", "short"}:
+                position_side = "long" if amt > 0 else "short"
+            if not hedge:
+                # One-way: a symbol holds a single net position whose side flips with the sign of
+                # the amount. Drop any prior entry for the symbol so a long->short flip can't leave
+                # a stale opposite-side row behind.
+                for key in [k for k in merged if k[0] == symbol]:
+                    merged.pop(key, None)
+            if abs(amt) == 0.0:
+                merged.pop((symbol, position_side), None)
+                continue
+            merged[(symbol, position_side)] = {
+                "symbol": symbol,
+                "position_side": position_side,
+                "size": abs(amt),
+                "price": _safe_float(pos.get("ep") or pos.get("entryPrice")),
+            }
+        self._set_ws_positions_cache(list(merged.values()))
+
     def _set_ws_open_orders_cache(self, orders: list[dict]) -> None:
         self._ws_open_orders_cache = [dict(x) for x in orders]
         self._ws_open_orders_cache_ts = time.monotonic()
@@ -467,9 +533,12 @@ class AsterBot(Passivbot):
         symbol = self._raw_symbol_to_symbol(raw_symbol, order_data)
         side = str(order_data.get("S") or "").lower()
         client_order_id = str(order_data.get("c") or "")
-        position_side = str(order_data.get("ps") or "").lower()
-        if position_side not in {"long", "short"}:
-            position_side = "long" if side == "buy" else "short"
+        position_side = self._infer_position_side(
+            side,
+            position_side_hint=order_data.get("ps"),
+            reduce_only=order_data.get("R"),
+            realized_pnl=order_data.get("rp"),
+        )
         fee_cost = abs(_safe_float(order_data.get("n")))
         fee_currency = str(order_data.get("N") or self.quote or "")
         event_id = f"{raw_symbol}:{trade_id}"
@@ -615,16 +684,14 @@ class AsterBot(Passivbot):
         balances: list[dict[str, Any]],
         positions: Optional[list[dict[str, Any]]] = None,
     ) -> Optional[float]:
+        # `positions` is accepted for call-site symmetry but intentionally unused: balance must be
+        # wallet balance EXCLUDING unrealized PnL (see _extract_account_collateral_balance), so
+        # position uPnL is never folded in here.
         if balances:
             self._merge_balance_asset_rows(balances, replace=False)
         merged_balances = list(self._ws_balance_assets_cache.values())
         if not merged_balances:
             return None
-        positions = positions or []
-        upnl_total = sum(
-            _safe_float(pos.get("up") or pos.get("unrealizedPnl"))
-            for pos in positions
-        )
         if self._aster_multi_assets_mode:
             total = 0.0
             seen = False
@@ -637,10 +704,9 @@ class AsterBot(Passivbot):
                     or balance.get("walletBalance")
                     or balance.get("cw")
                     or balance.get("crossWalletBalance")
-                    or balance.get("availableBalance")
                 )
                 seen = True
-            return (total + upnl_total) if seen else None
+            return total if seen else None
         for balance in merged_balances:
             asset = str(balance.get("a") or balance.get("asset") or "").upper()
             if asset != self.quote:
@@ -650,8 +716,7 @@ class AsterBot(Passivbot):
                 or balance.get("walletBalance")
                 or balance.get("cw")
                 or balance.get("crossWalletBalance")
-                or balance.get("availableBalance")
-            ) + upnl_total
+            )
         return None
 
     async def _handle_private_ws_message(self, payload: dict[str, Any], mode: str) -> None:
@@ -676,25 +741,8 @@ class AsterBot(Passivbot):
                 self.balance = balance_total
                 if previous_balance != balance_total:
                     await self.handle_balance_update(source=f"WS:{mode}")
-            normalized_positions = []
-            for pos in positions:
-                size = abs(_safe_float(pos.get("pa") or pos.get("positionAmt")))
-                if size == 0.0:
-                    continue
-                raw_symbol = str(pos.get("s") or pos.get("symbol") or "").upper()
-                position_side = str(pos.get("ps") or pos.get("positionSide") or "").lower()
-                if position_side not in {"long", "short"}:
-                    position_side = "long" if _safe_float(pos.get("pa") or pos.get("positionAmt")) > 0 else "short"
-                normalized_positions.append(
-                    {
-                        "symbol": self._raw_symbol_to_symbol(raw_symbol, pos),
-                        "position_side": position_side,
-                        "size": size,
-                        "price": _safe_float(pos.get("ep") or pos.get("entryPrice")),
-                    }
-                )
             if positions:
-                self._set_ws_positions_cache(normalized_positions)
+                self._merge_ws_positions(positions)
                 self.execution_scheduled = True
         elif event_type == "ORDER_TRADE_UPDATE":
             order_data = payload.get("o", {}) if isinstance(payload.get("o"), dict) else {}
@@ -985,12 +1033,35 @@ class AsterBot(Passivbot):
 
     async def update_exchange_config(self):
         target_dual_side = self._effective_hedge_mode()
-        if self._config_hedge_mode and not self.hedge_mode:
-            logging.info("Aster connector currently forces one-way mode; ignoring live.hedge_mode=true.")
+        # Fail fast on a config one-way mode can't represent: passivbot would try to hold both a
+        # long and a short on the same symbol, which a one-way account silently nets into one.
+        if not target_dual_side and self._both_position_sides_enabled():
+            raise RuntimeError(
+                "Aster config enables BOTH long and short but live.hedge_mode is false. "
+                "One-way mode cannot hold both sides on a symbol without diverging. "
+                "Set live.hedge_mode=true and restart on a flat account (no open positions/orders)."
+            )
         current_dual_side = await self.cca.get_position_mode()
         if current_dual_side != target_dual_side:
-            await self.cca.set_position_mode(target_dual_side)
-            logging.info("Aster position mode updated: dualSidePosition=%s", target_dual_side)
+            try:
+                await self.cca.set_position_mode(target_dual_side)
+                current_dual_side = target_dual_side
+                logging.info("Aster position mode updated: dualSidePosition=%s", target_dual_side)
+            except AsterAPIError as exc:
+                logging.error(
+                    "Aster could not set position mode to dualSidePosition=%s "
+                    "(Aster rejects this while positions/orders are open): %s",
+                    target_dual_side,
+                    exc,
+                )
+        if current_dual_side != target_dual_side:
+            # Account mode and strategy mode disagree: every order would carry the wrong
+            # positionSide and be rejected, so refuse to trade rather than spin on rejections.
+            raise RuntimeError(
+                f"Aster account position mode (dualSidePosition={current_dual_side}) does not match "
+                f"the configured mode (dualSidePosition={target_dual_side}). Flatten the account "
+                "(close positions, cancel orders) and restart so the mode can be switched."
+            )
         self._aster_dual_side_position = target_dual_side
 
         current_multi_assets = await self.cca.get_multi_assets_mode()

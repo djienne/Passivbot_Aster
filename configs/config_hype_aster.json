@@ -145,6 +145,7 @@
     "live": {
         "dry_run": false,
         "dry_run_wallet": 10000.0,
+        "hedge_mode": false,
         "approved_coins": {
             "long": [
                 "HYPE"

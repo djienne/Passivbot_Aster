@@ -87,6 +87,7 @@ TEST_CONFIG = {
         "pnls_max_lookback_days": 30,
         "dry_run": False,
         "dry_run_wallet": 10000.0,
+        "hedge_mode": False,
         "execution_delay_seconds": 2,
         "filter_by_min_effective_cost": True,
         "forced_mode_long": "",
@@ -330,9 +331,11 @@ def test_get_quote_aster_defaults_to_usdt():
 
 
 @pytest.mark.asyncio
-async def test_fetch_balance_single_asset_uses_account_available_balance():
+async def test_fetch_balance_single_asset_uses_cross_wallet_excluding_upnl():
     bot = _make_bot()
     bot._aster_multi_assets_mode = False
+    # totalMarginBalance (91.25) = wallet + uPnL and availableBalance (123.45) is margin-reduced;
+    # balance must be the wallet figure (totalCrossWalletBalance) so it excludes uPnL.
     bot.cca.fetch_account = AsyncMock(
         return_value={
             "totalMarginBalance": "91.25",
@@ -341,13 +344,15 @@ async def test_fetch_balance_single_asset_uses_account_available_balance():
             "assets": [{"asset": "USDT", "availableBalance": "90.0", "crossWalletBalance": "88.8", "marginBalance": "91.25", "marginAvailable": True}],
         }
     )
-    assert await bot.fetch_balance() == 91.25
+    assert await bot.fetch_balance() == 88.8
 
 
 @pytest.mark.asyncio
-async def test_fetch_balance_multi_asset_sums_margin_balances_of_margin_stables():
+async def test_fetch_balance_multi_asset_sums_wallet_balances_of_margin_stables():
     bot = _make_bot()
     bot._aster_multi_assets_mode = True
+    # Sum cross/wallet balances of margin-available stables only (USDF excluded; BNB not a stable),
+    # using wallet figures so uPnL (in marginBalance) is not counted: 10 + 5 = 15.0.
     bot.cca.fetch_account = AsyncMock(
         return_value={
             "availableBalance": "99.4",
@@ -359,12 +364,13 @@ async def test_fetch_balance_multi_asset_sums_margin_balances_of_margin_stables(
             ]
         }
     )
-    assert await bot.fetch_balance() == 17.25
+    assert await bot.fetch_balance() == 15.0
 
 
-def test_extract_ws_balance_total_multi_asset_sums_wallet_balances_and_upnl():
+def test_extract_ws_balance_total_multi_asset_sums_wallet_balances_excluding_upnl():
     bot = _make_bot()
     bot._aster_multi_assets_mode = True
+    # The position uPnL (0.93171179) must be ignored: balance is wallet balance only.
     total = bot._extract_ws_balance_total(
         [
             {"a": "USDT", "wb": "17.60042047"},
@@ -373,7 +379,7 @@ def test_extract_ws_balance_total_multi_asset_sums_wallet_balances_and_upnl():
         ],
         [{"up": "0.93171179"}],
     )
-    assert total == pytest.approx(117.62999999999998)
+    assert total == pytest.approx(116.69828821)
 
 
 @pytest.mark.asyncio
@@ -559,7 +565,7 @@ async def test_fetch_pnls_fans_out_per_symbol_and_sorts():
 
 
 @pytest.mark.asyncio
-async def test_update_exchange_config_enforces_one_way_and_balance_mode():
+async def test_update_exchange_config_honors_hedge_mode_and_balance_mode():
     config = copy.deepcopy(TEST_CONFIG)
     config["live"]["hedge_mode"] = True
     user_info = dict(ASTER_USER_INFO)
@@ -570,13 +576,42 @@ async def test_update_exchange_config_enforces_one_way_and_balance_mode():
         "passivbot.resolve_custom_endpoint_override", return_value=None
     ), patch("passivbot.CandlestickManager"):
         bot = AsterBot(config)
-    bot.cca.get_position_mode = AsyncMock(return_value=True)
+    # Account currently one-way; hedge_mode=true should switch it to dual-side.
+    bot.cca.get_position_mode = AsyncMock(return_value=False)
     bot.cca.set_position_mode = AsyncMock(return_value={"code": 200})
     bot.cca.get_multi_assets_mode = AsyncMock(return_value=False)
     bot.cca.set_multi_assets_mode = AsyncMock(return_value={"code": 200})
     await bot.update_exchange_config()
-    bot.cca.set_position_mode.assert_awaited_once_with(False)
+    bot.cca.set_position_mode.assert_awaited_once_with(True)
     bot.cca.set_multi_assets_mode.assert_awaited_once_with(True)
+    assert bot._aster_dual_side_position is True
+
+
+@pytest.mark.asyncio
+async def test_update_exchange_config_fails_fast_when_account_mode_cannot_switch():
+    # Want hedge, but the account refuses the switch (open positions); rather than send orders
+    # with the wrong positionSide we must raise.
+    bot = _make_bot()
+    bot._config_hedge_mode = True
+    bot.cca.get_position_mode = AsyncMock(return_value=False)
+    bot.cca.set_position_mode = AsyncMock(
+        side_effect=AsterAPIError("position exists", code=-4068)
+    )
+    bot.cca.get_multi_assets_mode = AsyncMock(return_value=False)
+    with pytest.raises(RuntimeError):
+        await bot.update_exchange_config()
+
+
+@pytest.mark.asyncio
+async def test_update_exchange_config_fails_fast_when_both_sides_in_one_way():
+    # One-way account but the strategy enables both long and short -> would diverge -> refuse.
+    bot = _make_bot()
+    bot._config_hedge_mode = False
+    bot.config["bot"]["short"]["total_wallet_exposure_limit"] = 0.5
+    bot.cca.get_position_mode = AsyncMock(return_value=False)
+    bot.cca.set_position_mode = AsyncMock(return_value={"code": 200})
+    with pytest.raises(RuntimeError):
+        await bot.update_exchange_config()
 
 
 @pytest.mark.asyncio
@@ -641,7 +676,8 @@ async def test_handle_private_account_update_merges_partial_multi_asset_balances
         },
         "v3",
     )
-    expected_balance = 116.82105510 + 0.12785969 + 0.00000064 + 0.26642823
+    # uPnL (0.26642823) is intentionally excluded from balance.
+    expected_balance = 116.82105510 + 0.12785969 + 0.00000064
     assert bot._ws_balance_cache == pytest.approx(expected_balance)
     assert bot.balance == pytest.approx(expected_balance)
     assert bot._ws_balance_assets_cache["USDF"]["wb"] == "116.82105510"
@@ -751,3 +787,87 @@ def test_build_fetcher_for_bot_supports_aster():
     bot = _make_bot()
     fetcher = _build_fetcher_for_bot(bot, ["BTC/USDT:USDT"])
     assert fetcher.__class__.__name__ == "AsterFetcher"
+
+
+def test_validate_order_allows_reduce_only_below_min_notional():
+    bot = _make_bot()
+    # BTC MIN_NOTIONAL is 5; this order's notional is 0.001 * 1000 = 1.0 < 5.
+    base = {"symbol": "BTC/USDT:USDT", "qty": 0.001, "price": 1000.0, "type": "limit"}
+    assert bot._validate_order({**base, "reduce_only": True}) is None
+    assert bot._validate_order({**base, "reduce_only": False}) is not None
+
+
+def test_infer_position_side_open_vs_close_one_way():
+    f = AsterBot._infer_position_side
+    # opens (no reduceOnly, zero realized pnl)
+    assert f("buy", position_side_hint="BOTH", realized_pnl=0.0) == "long"
+    assert f("sell", position_side_hint="BOTH", realized_pnl=0.0) == "short"
+    # closes detected via realized pnl
+    assert f("sell", position_side_hint="BOTH", realized_pnl=12.5) == "long"
+    assert f("buy", position_side_hint="BOTH", realized_pnl=-3.0) == "short"
+    # break-even close still detected via reduceOnly
+    assert f("sell", reduce_only=True, realized_pnl=0.0) == "long"
+    # an explicit hedge-mode hint always wins
+    assert f("buy", position_side_hint="SHORT", realized_pnl=0.0) == "short"
+
+
+def test_ws_and_rest_fill_position_side_agree_on_close():
+    bot = _make_bot()
+    # REST userTrades-style closing sell (realized pnl != 0)
+    rest_side = bot._normalize_trade_position_side(
+        {"symbol": "BTCUSDT", "side": "SELL", "positionSide": "BOTH", "realizedPnl": "5"},
+        5.0,
+    )
+    # WS ORDER_TRADE_UPDATE closing sell (reduce-only + realized pnl)
+    ws_event = bot._build_fill_event_from_ws_order(
+        {
+            "s": "BTCUSDT", "S": "SELL", "ps": "BOTH", "R": True, "rp": "5",
+            "t": 7, "l": "0.01", "L": "70000", "i": 1, "c": "",
+        },
+        1710008000000,
+    )
+    assert rest_side == "long"
+    assert ws_event["position_side"] == "long"
+
+
+@pytest.mark.asyncio
+async def test_account_update_merges_positions_without_dropping_other_symbols():
+    bot = _make_bot()
+    bot.balance = 100.0
+    bot._set_ws_positions_cache(
+        [
+            {"symbol": "BTC/USDT:USDT", "position_side": "long", "size": 0.5, "price": 70000.0},
+            {"symbol": "ETH/USDT:USDT", "position_side": "long", "size": 2.0, "price": 3500.0},
+        ]
+    )
+    bot.handle_balance_update = AsyncMock()
+    # ACCOUNT_UPDATE only carries the changed symbol (ETH); BTC must survive in the cache.
+    await bot._handle_private_ws_message(
+        {
+            "e": "ACCOUNT_UPDATE",
+            "E": 1710007000000,
+            "a": {"B": [], "P": [{"s": "ETHUSDT", "pa": "3.0", "ep": "3400", "ps": "LONG"}]},
+        },
+        "v3",
+    )
+    by_key = {(p["symbol"], p["position_side"]): p for p in bot._ws_positions_cache}
+    assert by_key[("BTC/USDT:USDT", "long")]["size"] == 0.5  # untouched
+    assert by_key[("ETH/USDT:USDT", "long")]["size"] == 3.0  # updated, not duplicated
+
+
+def test_get_order_execution_params_hedge_mode_uses_position_side():
+    bot = _make_bot()
+    bot._config_hedge_mode = True  # effective hedge = config AND capability(True)
+    params = bot.get_order_execution_params(
+        {
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "position_side": "long",
+            "reduce_only": True,
+            "type": "limit",
+            "custom_id": "abcdef",
+        }
+    )
+    assert params["positionSide"] == "LONG"
+    # reduceOnly must be omitted in hedge mode (Aster/Binance reject it there)
+    assert "reduceOnly" not in params
