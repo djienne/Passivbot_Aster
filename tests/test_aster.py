@@ -246,7 +246,7 @@ def test_sign_v3_params_nonce_is_monotonic_when_clock_repeats():
         first = client._sign_v3_params({})
         second = client._sign_v3_params({})
     assert int(second["nonce"]) == int(first["nonce"]) + 1
-    assert int(second["timestamp"]) == int(first["timestamp"])
+    assert int(second["timestamp"]) == int(first["timestamp"]) + 1
 
 
 def test_extract_error_details_tolerates_null_or_bad_codes():
@@ -1564,3 +1564,308 @@ def test_get_order_execution_params_hedge_mode_uses_position_side():
     assert params["positionSide"] == "LONG"
     # reduceOnly must be omitted in hedge mode (Aster/Binance reject it there)
     assert "reduceOnly" not in params
+
+
+@pytest.mark.asyncio
+async def test_execute_order_rounds_qty_down_and_rejects_zero():
+    bot = _make_bot()
+    bot.cca.create_order = AsyncMock(return_value={})
+    result = await bot.execute_order(
+        {
+            "symbol": "BTC/USDT:USDT",
+            "side": "buy",
+            "position_side": "long",
+            "qty": 0.0004,
+            "price": 70000.0,
+            "type": "limit",
+            "reduce_only": False,
+            "custom_id": "cid-rnd-0",
+        }
+    )
+    assert result == {}
+    bot.cca.create_order.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_execute_order_buy_price_rounds_down():
+    bot = _make_bot()
+    bot.cca.create_order = AsyncMock(
+        return_value={
+            "symbol": "BTCUSDT",
+            "orderId": 100,
+            "clientOrderId": "cid-rnd-1",
+            "side": "BUY",
+            "positionSide": "BOTH",
+            "origQty": "0.001",
+            "price": "70000.1",
+            "status": "NEW",
+            "time": 1710002000001,
+        }
+    )
+    await bot.execute_order(
+        {
+            "symbol": "BTC/USDT:USDT",
+            "side": "buy",
+            "position_side": "long",
+            "qty": 0.001,
+            "price": 70000.15,
+            "type": "limit",
+            "reduce_only": False,
+            "custom_id": "cid-rnd-1",
+        }
+    )
+    call_kwargs = bot.cca.create_order.await_args.kwargs
+    assert call_kwargs["price"] == pytest.approx(70000.1)
+
+
+@pytest.mark.asyncio
+async def test_execute_order_sell_price_rounds_up():
+    bot = _make_bot()
+    bot.cca.create_order = AsyncMock(
+        return_value={
+            "symbol": "BTCUSDT",
+            "orderId": 101,
+            "clientOrderId": "cid-rnd-2",
+            "side": "SELL",
+            "positionSide": "BOTH",
+            "origQty": "0.001",
+            "price": "70000.2",
+            "status": "NEW",
+            "time": 1710002000001,
+        }
+    )
+    await bot.execute_order(
+        {
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "position_side": "long",
+            "qty": 0.001,
+            "price": 70000.15,
+            "type": "limit",
+            "reduce_only": True,
+            "custom_id": "cid-rnd-2",
+        }
+    )
+    call_kwargs = bot.cca.create_order.await_args.kwargs
+    assert call_kwargs["price"] == pytest.approx(70000.2)
+
+
+@pytest.mark.asyncio
+async def test_execute_order_qty_truncates_not_rounds_up():
+    bot = _make_bot()
+    bot.cca.create_order = AsyncMock(
+        return_value={
+            "symbol": "BTCUSDT",
+            "orderId": 102,
+            "clientOrderId": "cid-rnd-3",
+            "side": "BUY",
+            "positionSide": "BOTH",
+            "origQty": "0.009",
+            "price": "70000.0",
+            "status": "NEW",
+            "time": 1710002000001,
+        }
+    )
+    await bot.execute_order(
+        {
+            "symbol": "BTC/USDT:USDT",
+            "side": "buy",
+            "position_side": "long",
+            "qty": 0.0099999,
+            "price": 70000.0,
+            "type": "limit",
+            "reduce_only": False,
+            "custom_id": "cid-rnd-3",
+        }
+    )
+    call_kwargs = bot.cca.create_order.await_args.kwargs
+    assert call_kwargs["amount"] == pytest.approx(0.009)
+
+
+@pytest.mark.asyncio
+async def test_update_exchange_config_by_symbols_sleeps_between_symbols(monkeypatch):
+    bot = _make_bot()
+    bot.max_leverage["BTC/USDT:USDT"] = 5
+    bot.max_leverage["ETH/USDT:USDT"] = 5
+    bot.cca.change_leverage = AsyncMock(return_value={"leverage": 5})
+    bot.cca.set_margin_type = AsyncMock(return_value={"code": 200})
+    sleep_durations: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def tracking_sleep(duration):
+        sleep_durations.append(duration)
+        await real_sleep(0)
+
+    monkeypatch.setattr("exchanges.aster.asyncio.sleep", tracking_sleep)
+    await bot.update_exchange_config_by_symbols(["BTC/USDT:USDT", "ETH/USDT:USDT"])
+    assert any(d >= 0.2 for d in sleep_durations)
+
+
+@pytest.mark.asyncio
+async def test_update_exchange_config_by_symbols_treats_code_4046_as_already_set(caplog):
+    import logging as _logging
+
+    bot = _make_bot()
+    bot.max_leverage["BTC/USDT:USDT"] = 5
+    bot.cca.change_leverage = AsyncMock(return_value={"leverage": 5})
+    bot.cca.set_margin_type = AsyncMock(
+        side_effect=AsterAPIError("margin type unchanged", status=400, code=-4046)
+    )
+    with caplog.at_level(_logging.INFO):
+        await bot.update_exchange_config_by_symbols(["BTC/USDT:USDT"])
+    assert any("already set" in rec.message.lower() for rec in caplog.records)
+    assert not any("error setting cross margin" in rec.message.lower() for rec in caplog.records)
+
+
+def test_next_timestamp_ms_is_strictly_monotonic_when_wall_clock_repeats():
+    client = AsterRestClient(
+        AsterConfiguration(
+            api_user=ASTER_USER_INFO["api_user"],
+            api_signer=ASTER_USER_INFO["api_signer"],
+            api_private_key=ASTER_USER_INFO["api_private_key"],
+        )
+    )
+    with patch("exchanges.aster_rest.time.time", return_value=1000.0):
+        first = client._next_timestamp_ms()
+        second = client._next_timestamp_ms()
+        third = client._next_timestamp_ms()
+    assert second == first + 1
+    assert third == second + 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_positions_filters_dust_with_position_side_both():
+    bot = _make_bot()
+    bot._ws_positions_cache = None
+    bot._ws_positions_cache_ts = 0.0
+    bot.cca = SimpleNamespace(
+        fetch_position_risk=AsyncMock(
+            return_value=[
+                {
+                    "symbol": "BTCUSDT",
+                    "positionAmt": "0.0000000000001",
+                    "positionSide": "BOTH",
+                    "entryPrice": "0",
+                },
+                {
+                    "symbol": "ETHUSDT",
+                    "positionAmt": "0.5",
+                    "positionSide": "LONG",
+                    "entryPrice": "3000",
+                },
+            ]
+        )
+    )
+    positions = await bot.fetch_positions()
+    symbols = {(p["symbol"], p["position_side"]): p for p in positions}
+    assert ("BTC/USDT:USDT", "long") not in symbols
+    assert ("BTC/USDT:USDT", "short") not in symbols
+    assert symbols[("ETH/USDT:USDT", "long")]["size"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_handle_public_ws_message_rejects_nan_bid():
+    bot = _make_bot()
+    bot._ws_tickers_cache = {}
+    bot._ws_ticker_event_times = {}
+    bot._ws_last_message_ms = 0
+    await bot._handle_public_ws_message(
+        {"s": "BTCUSDT", "E": 1710007000000, "b": "nan", "a": "70000.5"},
+        "bookTicker",
+    )
+    assert "BTC/USDT:USDT" not in bot._ws_tickers_cache
+
+
+@pytest.mark.asyncio
+async def test_handle_public_ws_message_rejects_infinite_ask():
+    bot = _make_bot()
+    bot._ws_tickers_cache = {}
+    bot._ws_ticker_event_times = {}
+    bot._ws_last_message_ms = 0
+    await bot._handle_public_ws_message(
+        {"s": "BTCUSDT", "E": 1710007000000, "b": "70000.0", "a": "inf"},
+        "bookTicker",
+    )
+    assert "BTC/USDT:USDT" not in bot._ws_tickers_cache
+
+
+@pytest.mark.asyncio
+async def test_cancel_all_open_orders_returns_list_response_unchanged():
+    client = AsterRestClient(
+        AsterConfiguration(
+            api_user=ASTER_USER_INFO["api_user"],
+            api_signer=ASTER_USER_INFO["api_signer"],
+            api_private_key=ASTER_USER_INFO["api_private_key"],
+        )
+    )
+    fake_list = [{"orderId": 1, "status": "CANCELED"}, {"orderId": 2, "status": "CANCELED"}]
+    with patch.object(client, "_private_request_json", AsyncMock(return_value=fake_list)):
+        result = await client.cancel_all_open_orders("BTC/USDT:USDT")
+    assert result == fake_list
+
+
+@pytest.mark.asyncio
+async def test_account_config_update_invalidates_positions_cache_on_mode_flip(caplog):
+    import logging as _logging
+
+    bot = _make_bot()
+    bot._aster_dual_side_position = False
+    bot._ws_positions_cache = [
+        {"symbol": "BTC/USDT:USDT", "position_side": "long", "size": 0.02, "price": 70000.0},
+    ]
+    bot._ws_positions_cache_ts = 5.0
+    with caplog.at_level(_logging.WARNING):
+        await bot._handle_private_ws_message(
+            {"e": "ACCOUNT_CONFIG_UPDATE", "E": 1710008100000, "pm": True},
+            "v3",
+        )
+    assert bot._aster_dual_side_position is True
+    assert bot._ws_positions_cache == []
+    assert bot._ws_positions_cache_ts == 0.0
+    assert any("position mode changed" in rec.message.lower() for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_account_config_update_noop_when_mode_unchanged():
+    bot = _make_bot()
+    bot._aster_dual_side_position = True
+    cached = [
+        {"symbol": "BTC/USDT:USDT", "position_side": "long", "size": 0.02, "price": 70000.0},
+    ]
+    bot._ws_positions_cache = list(cached)
+    bot._ws_positions_cache_ts = 5.0
+    await bot._handle_private_ws_message(
+        {"e": "ACCOUNT_CONFIG_UPDATE", "E": 1710008200000, "pm": True},
+        "v3",
+    )
+    assert bot._aster_dual_side_position is True
+    assert bot._ws_positions_cache == cached
+    assert bot._ws_positions_cache_ts == 5.0
+
+
+@pytest.mark.asyncio
+async def test_keepalive_loop_survives_transient_failure(monkeypatch):
+    config = AsterWebsocketConfig(keepalive_interval_seconds=1.0, forced_reconnect_seconds=86400.0)
+    rest_client = SimpleNamespace(
+        keepalive_listen_key=AsyncMock(
+            side_effect=[RuntimeError("boom"), None, asyncio.CancelledError()]
+        )
+    )
+    mgr = AsterWebsocketManager(config, rest_client)
+    mgr._listen_key = "fake-listen-key"
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(seconds):
+        sleep_calls.append(float(seconds))
+        if len(sleep_calls) >= 4:
+            mgr._stop.set()
+
+    monkeypatch.setattr("exchanges.aster_ws.asyncio.sleep", fake_sleep)
+
+    try:
+        await mgr._keepalive_loop()
+    except asyncio.CancelledError:
+        pass
+
+    assert rest_client.keepalive_listen_key.await_count >= 2
+    assert any(abs(s - min(config.keepalive_interval_seconds, 300.0)) < 1e-6 for s in sleep_calls)

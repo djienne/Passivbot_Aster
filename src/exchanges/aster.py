@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -20,7 +21,7 @@ from exchanges.aster_rest import (
     aster_symbol_to_passivbot_symbol,
 )
 from exchanges.aster_ws import AsterWebsocketConfig, AsterWebsocketManager
-from passivbot import Passivbot, custom_id_to_snake, logging, round_
+from passivbot import Passivbot, custom_id_to_snake, logging, round_, round_dn, round_up
 from utils import utc_ms
 
 
@@ -207,6 +208,20 @@ class AsterBot(Passivbot):
         for event_id in ordered_ids[:trim_count]:
             self._ws_fill_events_cache.pop(event_id, None)
 
+    def _prune_order_state_caches(self) -> None:
+        cap = self._ws_fill_events_max
+        if len(self._ws_order_event_times) > cap:
+            ordered = sorted(
+                self._ws_order_event_times.items(), key=lambda kv: kv[1]
+            )
+            trim = len(ordered) - cap
+            for order_id, _ in ordered[:trim]:
+                self._ws_order_event_times.pop(order_id, None)
+        if len(self._aster_order_detail_cache) > cap:
+            trim = len(self._aster_order_detail_cache) - cap
+            for key in list(self._aster_order_detail_cache.keys())[:trim]:
+                self._aster_order_detail_cache.pop(key, None)
+
     def _effective_hedge_mode(self) -> bool:
         return bool(self._config_hedge_mode and self.hedge_mode)
 
@@ -214,6 +229,15 @@ class AsterBot(Passivbot):
         long_on = float(self.bot_value("long", "total_wallet_exposure_limit") or 0.0) > 0.0
         short_on = float(self.bot_value("short", "total_wallet_exposure_limit") or 0.0) > 0.0
         return long_on and short_on
+
+    def _is_dust_position(self, symbol: str, position_amt: float) -> bool:
+        if position_amt == 0.0:
+            return True
+        qty_step = 0.0
+        qty_steps = getattr(self, "qty_steps", None)
+        if isinstance(qty_steps, dict):
+            qty_step = float(qty_steps.get(symbol, 0.0) or 0.0)
+        return qty_step > 0.0 and abs(position_amt) < qty_step / 2.0
 
     def _raw_symbol_to_symbol(self, raw_symbol: str, raw: Optional[dict[str, Any]] = None) -> str:
         raw_symbol = str(raw_symbol or "").upper()
@@ -396,6 +420,8 @@ class AsterBot(Passivbot):
         reduce_only = _safe_bool(order.get("reduce_only"), default=False)
         if order_type == "market" and not self.live_value("market_orders_allowed"):
             return "market orders are disabled by config"
+        if qty <= 0.0:
+            return f"qty {qty} rounded to zero for step {self.qty_steps.get(symbol, 0.0)}"
         min_qty = float(self.min_qtys.get(symbol, 0.0) or 0.0)
         if min_qty and qty < min_qty and not reduce_only:
             return f"qty {qty} below min_qty {min_qty}"
@@ -435,7 +461,8 @@ class AsterBot(Passivbot):
         for elm in fetched:
             raw_symbol = str(elm.get("symbol") or "").upper()
             position_amt = _safe_float(elm.get("positionAmt"))
-            if position_amt == 0.0:
+            symbol = self._raw_symbol_to_symbol(raw_symbol, elm)
+            if self._is_dust_position(symbol, position_amt):
                 continue
             raw_ps = str(elm.get("positionSide") or "BOTH").upper()
             if raw_ps == "LONG":
@@ -446,7 +473,7 @@ class AsterBot(Passivbot):
                 position_side = "long" if position_amt > 0.0 else "short"
             positions.append(
                 {
-                    "symbol": self._raw_symbol_to_symbol(raw_symbol, elm),
+                    "symbol": symbol,
                     "position_side": position_side,
                     "size": abs(position_amt),
                     "price": _safe_float(elm.get("entryPrice")),
@@ -551,7 +578,7 @@ class AsterBot(Passivbot):
                 # a stale opposite-side row behind.
                 for key in [k for k in merged if k[0] == symbol]:
                     merged.pop(key, None)
-            if abs(amt) == 0.0:
+            if self._is_dust_position(symbol, amt):
                 merged.pop((symbol, position_side), None)
                 continue
             merged[(symbol, position_side)] = {
@@ -712,13 +739,14 @@ class AsterBot(Passivbot):
         for elm in positions:
             raw_symbol = str(elm.get("symbol") or "").upper()
             position_amt = _safe_float(elm.get("positionAmt"))
-            if position_amt == 0.0:
+            symbol = self._raw_symbol_to_symbol(raw_symbol, elm)
+            if self._is_dust_position(symbol, position_amt):
                 continue
             raw_ps = str(elm.get("positionSide") or "BOTH").upper()
             position_side = "long" if raw_ps == "LONG" or (raw_ps == "BOTH" and position_amt > 0.0) else "short"
             fresh_positions.append(
                 {
-                    "symbol": self._raw_symbol_to_symbol(raw_symbol, elm),
+                    "symbol": symbol,
                     "position_side": position_side,
                     "size": abs(position_amt),
                     "price": _safe_float(elm.get("entryPrice")),
@@ -810,6 +838,12 @@ class AsterBot(Passivbot):
         now_ms = utc_ms()
         self._ws_private_last_message_ms = now_ms
         self._ws_last_message_ms = now_ms
+        if event_type == "listenKeyExpired":
+            logging.warning(
+                "Aster private WS listen key expired; reconnect requested. event_time=%s",
+                event_time or "unknown",
+            )
+            return
         if event_type == "ACCOUNT_UPDATE":
             account_data = payload.get("a", {}) if isinstance(payload.get("a"), dict) else {}
             balances = account_data.get("B", []) if isinstance(account_data.get("B"), list) else []
@@ -858,12 +892,19 @@ class AsterBot(Passivbot):
                 self._replace_ws_open_order(normalized_order)
             elif order_id:
                 self._remove_ws_open_order(order_id, symbol)
+            if status in {"FILLED", "CANCELED", "EXPIRED", "REJECTED"} and order_id:
+                self._ws_order_event_times.pop(event_key, None)
+                self._aster_order_detail_cache.pop(
+                    self._order_cache_key(symbol, order_id), None
+                )
+            self._prune_order_state_caches()
             fill_event = self._build_fill_event_from_ws_order(order_data, event_time)
             if fill_event is not None:
                 self.execution_scheduled = True
                 await self.maybe_capture_divergence_snapshot(
                     "fill_event",
                     extra={"fill_event": fill_event, "mode": mode},
+                    throttle_ms=500,
                 )
             self.handle_order_update([normalized_order])
         elif event_type == "ACCOUNT_CONFIG_UPDATE":
@@ -875,12 +916,16 @@ class AsterBot(Passivbot):
                     int(self.max_leverage.get(symbol, 0) or 0),
                 )
             if "pm" in payload:
-                self._aster_dual_side_position = _safe_bool(payload.get("pm"), default=False)
-        elif event_type == "listenKeyExpired":
-            logging.warning(
-                "Aster private WS listen key expired; reconnect requested. payload=%s",
-                payload,
-            )
+                new_mode = _safe_bool(payload.get("pm"), default=False)
+                if new_mode != self._aster_dual_side_position:
+                    logging.warning(
+                        "Aster position mode changed mid-run: dualSidePosition %s -> %s; invalidating position cache.",
+                        self._aster_dual_side_position,
+                        new_mode,
+                    )
+                    self._ws_positions_cache = []
+                    self._ws_positions_cache_ts = 0.0
+                self._aster_dual_side_position = new_mode
 
     async def _handle_public_ws_message(self, payload: dict[str, Any], stream: Optional[str]) -> None:
         if not isinstance(payload, dict):
@@ -899,7 +944,7 @@ class AsterBot(Passivbot):
         self._ws_last_message_ms = now_ms
         bid = _safe_float(payload.get("b") or payload.get("bidPrice") or payload.get("bid"))
         ask = _safe_float(payload.get("a") or payload.get("askPrice") or payload.get("ask"))
-        if bid < 0.0 or ask < 0.0:
+        if not math.isfinite(bid) or not math.isfinite(ask) or bid < 0.0 or ask < 0.0:
             return
         self._ws_tickers_cache[symbol] = {
             "bid": bid,
@@ -1041,14 +1086,20 @@ class AsterBot(Passivbot):
         qty = abs(float(normalized_order["qty"]))
         qty_step = float(self.qty_steps.get(normalized_order["symbol"], 0.0) or 0.0)
         if qty_step > 0.0:
-            qty = float(round_(qty, qty_step))
+            qty = float(round_dn(qty, qty_step))
         normalized_order["qty"] = qty
 
         if normalized_order.get("price") is not None:
             price = float(normalized_order["price"])
             price_step = float(self.price_steps.get(normalized_order["symbol"], 0.0) or 0.0)
             if price_step > 0.0:
-                price = float(round_(price, price_step))
+                side = str(normalized_order.get("side", "")).lower()
+                if side == "buy":
+                    price = float(round_dn(price, price_step))
+                elif side == "sell":
+                    price = float(round_up(price, price_step))
+                else:
+                    price = float(round_(price, price_step))
             normalized_order["price"] = price
 
         validation_error = self._validate_order(normalized_order)
@@ -1242,9 +1293,10 @@ class AsterBot(Passivbot):
 
     async def update_exchange_config_by_symbols(self, symbols: list):
         await self._refresh_max_leverage_from_brackets(symbols)
-        for symbol in symbols:
-            if symbol not in self.markets_dict:
-                continue
+        relevant_symbols = [s for s in symbols if s in self.markets_dict]
+        for idx, symbol in enumerate(relevant_symbols):
+            if idx > 0:
+                await asyncio.sleep(0.2)
             leverage = int(self.config_get(["live", "leverage"], symbol=symbol))
             max_leverage = int(self.max_leverage.get(symbol, 0) or 0)
             if max_leverage > 0:
@@ -1258,8 +1310,7 @@ class AsterBot(Passivbot):
                 await self.cca.set_margin_type(symbol, "CROSSED")
                 logging.info("%s: set cross margin mode", symbol)
             except AsterAPIError as exc:
-                msg = str(exc).lower()
-                if "no need to change" in msg or "same margin type" in msg:
+                if exc.code == -4046 or "no need to change" in str(exc).lower():
                     logging.info("%s: cross margin mode already set", symbol)
                 else:
                     logging.error("%s: error setting cross margin mode %s", symbol, exc)
