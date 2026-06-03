@@ -1251,25 +1251,34 @@ class Passivbot(ExchangeInterface):
                         break
                     await asyncio.sleep(0.1)
                 # WS liveness watchdog with exponential backoff
+                ws_liveness_ms = getattr(self, "_ws_private_last_message_ms", self._ws_last_message_ms)
                 if (
                     hasattr(self, "maintainers")
                     and "watch_orders" in self.maintainers
-                    and self._ws_last_message_ms > 0
-                    and utc_ms() - self._ws_last_message_ms > self._ws_watchdog_backoff
+                    and ws_liveness_ms > 0
+                    and utc_ms() - ws_liveness_ms > self._ws_watchdog_backoff
                 ):
                     logging.warning(
                         "WS stale: no message for %.0fs (threshold %.0fs) — forcing reconnect",
-                        (utc_ms() - self._ws_last_message_ms) / 1000,
+                        (utc_ms() - ws_liveness_ms) / 1000,
                         self._ws_watchdog_backoff / 1000,
                     )
                     self._health_ws_reconnects += 1
                     try:
-                        self.maintainers["watch_orders"].cancel()
-                        await asyncio.sleep(0.5)
+                        old_task = self.maintainers["watch_orders"]
+                        old_task.cancel()
+                        if hasattr(self, "ws_manager"):
+                            await self.ws_manager.close()
+                        try:
+                            await asyncio.wait_for(old_task, timeout=5.0)
+                        except (asyncio.CancelledError, asyncio.TimeoutError):
+                            pass
                         self.maintainers["watch_orders"] = asyncio.create_task(
                             self.watch_orders()
                         )
                         self._ws_last_message_ms = utc_ms()
+                        if hasattr(self, "_ws_private_last_message_ms"):
+                            self._ws_private_last_message_ms = self._ws_last_message_ms
                     except Exception as e:
                         logging.error("WS reconnect failed: %s", e)
                         self._ws_reconnect_failures.append(utc_ms())
@@ -1288,8 +1297,8 @@ class Passivbot(ExchangeInterface):
                         )
                         await self.restart_bot()
                 elif (
-                    self._ws_last_message_ms > 0
-                    and utc_ms() - self._ws_last_message_ms <= 120_000
+                    ws_liveness_ms > 0
+                    and utc_ms() - ws_liveness_ms <= 120_000
                     and self._ws_watchdog_backoff > 120_000
                 ):
                     # WS is healthy again — reset backoff
@@ -4657,7 +4666,7 @@ class Passivbot(ExchangeInterface):
                 "unstuck_allowances": unstuck_allowances,
                 "balance": self.balance,
                 "positions": deepcopy(self.positions),
-                "fetched_positions": deepcopy(self.fetched_positions),
+                "fetched_positions": deepcopy(getattr(self, "fetched_positions", {})),
                 "open_orders": deepcopy(self.open_orders),
                 "trailing_prices": deepcopy(getattr(self, "trailing_prices", {})),
                 "PB_modes": deepcopy(self.PB_modes),

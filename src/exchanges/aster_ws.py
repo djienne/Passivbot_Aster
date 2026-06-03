@@ -40,7 +40,7 @@ class AsterWebsocketConfig:
     keepalive_interval_seconds: float = 1800.0
     immediate_keepalive_on_connect: bool = True
     forced_reconnect_seconds: float = 23 * 60 * 60
-    private_stale_seconds: Optional[float] = None
+    private_stale_seconds: Optional[float] = 180.0
     public_stale_seconds: float = 60.0
     receive_timeout_seconds: float = 5.0
     heartbeat_seconds: float = 20.0
@@ -130,6 +130,10 @@ class AsterWebsocketManager:
         return time.monotonic() - self._last_public_message_s >= stale_seconds
 
     @staticmethod
+    def _normalize_public_symbols(symbols: list[str], limit: int = 200) -> tuple[str, ...]:
+        return tuple(sorted({symbol for symbol in symbols if symbol})[:limit])
+
+    @staticmethod
     def _raise_if_task_failed(task: Optional[asyncio.Task], label: str) -> None:
         if task is None or not task.done() or task.cancelled():
             return
@@ -144,6 +148,7 @@ class AsterWebsocketManager:
     ) -> None:
         while not self._stop.is_set():
             keepalive_task: Optional[asyncio.Task] = None
+            ws: Optional[aiohttp.ClientWebSocketResponse] = None
             start_s = time.monotonic()
             try:
                 # Prefer reusing an existing listen key via keepalive (PUT)
@@ -169,11 +174,12 @@ class AsterWebsocketManager:
                     self._listen_key = listen_key
                     self._listen_key_mode = mode
                 logging.info("Aster private WS connecting: %s", f"{self._ws_root()}/ws/{listen_key}")
-                self._private_ws = await self.rest_client.session.ws_connect(
+                ws = await self.rest_client.session.ws_connect(
                     f"{self._ws_root()}/ws/{listen_key}",
                     heartbeat=self.config.heartbeat_seconds,
                     autoping=True,
                 )
+                self._private_ws = ws
                 self._last_private_message_s = time.monotonic()
                 self._private_connected_at_s = self._last_private_message_s
                 keepalive_task = asyncio.create_task(self._keepalive_loop())
@@ -194,7 +200,7 @@ class AsterWebsocketManager:
                         raise TimeoutError("aster private websocket forced reconnect")
                     try:
                         msg = await asyncio.wait_for(
-                            self._private_ws.receive(),
+                            ws.receive(),
                             timeout=self.config.receive_timeout_seconds,
                         )
                     except asyncio.TimeoutError:
@@ -254,12 +260,13 @@ class AsterWebsocketManager:
                         await keepalive_task
                     except BaseException:
                         pass
-                if self._private_ws is not None:
+                if ws is not None:
                     try:
-                        await self._private_ws.close()
+                        await ws.close()
                     except Exception:
                         pass
-                    self._private_ws = None
+                    if self._private_ws is ws:
+                        self._private_ws = None
                 # Do NOT delete the listen key on reconnect.  Per Aster V3
                 # docs, POST returns the same active key and extends it.
                 # DELETEing here creates a race: the next POST may return a
@@ -279,26 +286,34 @@ class AsterWebsocketManager:
         symbols_provider: Callable[[], list[str]],
     ) -> None:
         while not self._stop.is_set():
+            ws: Optional[aiohttp.ClientWebSocketResponse] = None
             start_s = time.monotonic()
             try:
-                symbols = [s for s in symbols_provider() if s]
-                if not symbols:
+                raw_symbols = sorted({s for s in symbols_provider() if s})
+                if not raw_symbols:
                     await asyncio.sleep(5.0)
                     continue
+                if len(raw_symbols) > 200:
+                    logging.warning(
+                        "Aster public WS symbol set has %d streams; subscribing to first 200",
+                        len(raw_symbols),
+                    )
+                subscribed_symbols = self._normalize_public_symbols(raw_symbols)
                 streams = "/".join(
                     f"{symbol.split('/', 1)[0].lower()}{symbol.split('/', 1)[1].split(':', 1)[0].replace('/', '').lower()}@bookTicker"
-                    for symbol in symbols
+                    for symbol in subscribed_symbols
                 )
                 ws_url = f"{self._ws_root()}/stream?streams={streams}"
                 logging.info("Aster public WS connecting: %s", ws_url)
-                self._public_ws = await self.rest_client.session.ws_connect(
+                ws = await self.rest_client.session.ws_connect(
                     ws_url,
                     heartbeat=self.config.heartbeat_seconds,
                     autoping=True,
                 )
+                self._public_ws = ws
                 self._last_public_message_s = time.monotonic()
                 self._public_connected_at_s = self._last_public_message_s
-                logging.info("Aster public WS connected for %s stream(s)", len(symbols))
+                logging.info("Aster public WS connected for %s stream(s)", len(subscribed_symbols))
                 while not self._stop.is_set():
                     if (
                         self._public_failures > 0
@@ -310,11 +325,14 @@ class AsterWebsocketManager:
                             time.monotonic() - self._public_connected_at_s,
                         )
                         self._public_failures = 0
+                    current_symbols = self._normalize_public_symbols(symbols_provider())
+                    if current_symbols != subscribed_symbols:
+                        raise TimeoutError("aster public websocket symbol set changed")
                     if time.monotonic() - start_s >= self.config.forced_reconnect_seconds:
                         raise TimeoutError("aster public websocket forced reconnect")
                     try:
                         msg = await asyncio.wait_for(
-                            self._public_ws.receive(),
+                            ws.receive(),
                             timeout=self.config.receive_timeout_seconds,
                         )
                     except asyncio.TimeoutError:
@@ -353,12 +371,13 @@ class AsterWebsocketManager:
                 await self._call_callback(public_reconnect_callback, exc)
                 await asyncio.sleep(delay)
             finally:
-                if self._public_ws is not None:
+                if ws is not None:
                     try:
-                        await self._public_ws.close()
+                        await ws.close()
                     except Exception:
                         pass
-                    self._public_ws = None
+                    if self._public_ws is ws:
+                        self._public_ws = None
                 self._public_connected_at_s = 0.0
                 if self._stop.is_set():
                     return
@@ -406,11 +425,13 @@ class AsterWebsocketManager:
                 await self._private_ws.close()
             except Exception:
                 pass
+            self._private_ws = None
         if self._public_ws is not None:
             try:
                 await self._public_ws.close()
             except Exception:
                 pass
+            self._public_ws = None
         if self._listen_key:
             await self.rest_client.close_listen_key(self._listen_key)
             self._listen_key = ""

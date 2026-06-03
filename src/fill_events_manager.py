@@ -1700,25 +1700,44 @@ class AsterFetcher(BaseFetcher):
         self.api = api
         self.symbols = symbols
         self.symbol_resolver = symbol_resolver
-        self._order_detail_cache: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        self._order_detail_cache: Dict[Tuple[str, str], Tuple[str, str, object, str]] = {}
 
     @staticmethod
-    def _normalize_position_side(side: str, raw_trade: dict, pnl: float) -> str:
+    def _first_present_value(row: dict, *fields: str):
+        for field in fields:
+            value = row.get(field)
+            if value not in (None, ""):
+                return value
+        return None
+
+    @staticmethod
+    def _truthy(value) -> bool:
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return False
+        return str(value).strip().lower() in {"true", "1", "yes", "y"}
+
+    @classmethod
+    def _normalize_position_side(cls, side: str, raw_trade: dict, pnl: float) -> str:
         raw_ps = str(raw_trade.get("positionSide") or "").lower()
         if raw_ps in ("long", "short"):
             return raw_ps
+        is_close = cls._truthy(raw_trade.get("reduceOnly", raw_trade.get("reduce_only"))) or pnl != 0.0
         if side == "buy":
-            return "long" if pnl == 0.0 else "short"
-        return "short" if pnl == 0.0 else "long"
+            return "short" if is_close else "long"
+        return "long" if is_close else "short"
 
-    async def _get_order_details(self, symbol: str, order_id: Optional[str]) -> Tuple[str, str]:
+    async def _get_order_details(self, symbol: str, order_id: Optional[str]) -> Tuple[str, str, object, str]:
         if not order_id:
-            return "", "unknown"
+            return "", "unknown", None, ""
         key = (symbol, str(order_id))
         if key in self._order_detail_cache:
             return self._order_detail_cache[key]
         client_oid = ""
         pb_type = "unknown"
+        reduce_only = None
+        position_side = ""
         try:
             orders = await self.api.fetch_all_orders(symbol, order_id=int(order_id), limit=1)
         except Exception:
@@ -1728,8 +1747,10 @@ class AsterFetcher(BaseFetcher):
             client_oid = str(info.get("clientOrderId") or info.get("origClientOrderId") or "")
             if client_oid:
                 pb_type = custom_id_to_snake(client_oid)
-        self._order_detail_cache[key] = (client_oid, pb_type)
-        return client_oid, pb_type
+            reduce_only = info.get("reduceOnly", info.get("reduce_only"))
+            position_side = str(info.get("positionSide") or "")
+        self._order_detail_cache[key] = (client_oid, pb_type, reduce_only, position_side)
+        return self._order_detail_cache[key]
 
     async def fetch(
         self,
@@ -1742,26 +1763,36 @@ class AsterFetcher(BaseFetcher):
         symbols = [self.symbol_resolver(sym) for sym in self.symbols if self.symbol_resolver(sym)]
         for symbol in sorted(set(symbols)):
             try:
-                trades = await self.api.fetch_user_trades(
-                    symbol,
-                    start_time=since_ms,
-                    end_time=until_ms,
-                    limit=1000,
-                )
+                if since_ms is not None or until_ms is not None:
+                    trades = await self.api.fetch_user_trades_range(
+                        symbol,
+                        start_time=since_ms,
+                        end_time=until_ms,
+                        limit=1000,
+                    )
+                else:
+                    trades = await self.api.fetch_user_trades(symbol, limit=1000)
             except Exception as exc:
                 logger.debug("AsterFetcher.fetch_user_trades failed for %s: %s", symbol, exc)
                 continue
             batch_events: List[Dict[str, object]] = []
             for raw_trade in trades:
                 raw_symbol = str(raw_trade.get("symbol") or "")
-                trade_id = raw_trade.get("id") or raw_trade.get("tradeId")
+                trade_id = self._first_present_value(raw_trade, "id", "tradeId")
                 if trade_id in (None, ""):
                     continue
                 event_id = f"{raw_symbol}:{trade_id}"
-                client_oid, pb_type = detail_cache.get(event_id, ("", "unknown"))
-                order_id = raw_trade.get("orderId") or raw_trade.get("orderID")
+                cached_details = detail_cache.get(event_id, ("", "unknown"))
+                client_oid, pb_type = cached_details[:2]
+                order_id = self._first_present_value(raw_trade, "orderId", "orderID")
                 if not client_oid and order_id not in (None, ""):
-                    client_oid, pb_type = await self._get_order_details(symbol, str(order_id))
+                    client_oid, pb_type, reduce_only, position_side_hint = await self._get_order_details(symbol, str(order_id))
+                    if reduce_only is not None or position_side_hint:
+                        raw_trade = dict(raw_trade)
+                        if reduce_only is not None:
+                            raw_trade["reduceOnly"] = reduce_only
+                        if position_side_hint:
+                            raw_trade["positionSide"] = position_side_hint
                 if not client_oid:
                     client_oid = str(raw_trade.get("clientOrderId") or "")
                     if client_oid:

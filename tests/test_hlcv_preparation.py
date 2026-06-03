@@ -589,6 +589,24 @@ class TestHLCVManagerMarketSettings:
                 assert mss["maker_fee"] == 0.0002
                 assert mss["taker_fee"] == 0.00055
 
+    @pytest.mark.asyncio
+    async def test_get_market_specific_settings_aster_fee_override(self, tmp_path, mock_exchange, mock_markets):
+        """Test that Aster fees default to the base Aster schedule."""
+        with patch('hlcv_preparation.load_ccxt_instance', return_value=mock_exchange):
+            with patch('hlcv_preparation.load_markets', return_value=mock_markets):
+                om = HLCVManager(
+                    exchange="aster",
+                    start_date="2024-01-01",
+                    end_date="2024-01-02",
+                )
+
+                await om.load_markets()
+
+                mss = om.get_market_specific_settings("BTC")
+
+                assert mss["maker_fee"] == 0.0
+                assert mss["taker_fee"] == 0.0004
+
 
 # ============================================================================
 # Test Class: First Timestamp Tracking

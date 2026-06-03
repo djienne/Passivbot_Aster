@@ -6,9 +6,12 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from config_utils import require_live_value
+from ccxt.base.errors import NetworkError, RateLimitExceeded
 from exchanges.aster_rest import (
+    ASTER_STABLE_ASSETS,
     AsterAPIError,
     AsterConfiguration,
+    AsterExecutionStatusUnknown,
     AsterRestClient,
     passivbot_symbol_to_aster_symbol,
     _safe_bool,
@@ -23,6 +26,18 @@ from utils import utc_ms
 
 class AsterPhaseNotReadyError(RuntimeError):
     pass
+
+
+def _first_present_value(row: dict[str, Any], *fields: str) -> Any:
+    for field in fields:
+        value = row.get(field)
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def _wallet_balance_value(row: dict[str, Any]) -> Any:
+    return _first_present_value(row, "walletBalance", "wb", "crossWalletBalance", "cw")
 
 
 class AsterBot(Passivbot):
@@ -47,12 +62,18 @@ class AsterBot(Passivbot):
         self._ws_open_orders_cache_ts = 0.0
         self._ws_tickers_cache: dict[str, dict[str, float]] = {}
         self._ws_tickers_cache_ts = 0.0
-        self._ws_private_event_times: dict[str, int] = {}
+        self._ws_private_last_message_ms = 0
+        self._ws_public_last_message_ms = 0
         self._ws_order_event_times: dict[str, int] = {}
         self._ws_ticker_event_times: dict[str, int] = {}
         self._ws_fill_events_cache: dict[str, dict] = {}
         self._ws_fill_events_max = 2000
-        self._aster_order_detail_cache: dict[tuple[str, str], tuple[str, str]] = {}
+        self._aster_order_detail_cache: dict[tuple[str, str], tuple[str, str, Any, str, float]] = {}
+        self._ws_order_event_times_max = 5000
+        self._aster_order_detail_cache_max = 5000
+        self._private_reconcile_lock = asyncio.Lock()
+        self._last_private_reconcile_s = 0.0
+        self._private_reconcile_interval_s = 30.0
 
     def create_ccxt_sessions(self):
         self.aster_config = AsterConfiguration.from_user_info(self.user_info)
@@ -123,7 +144,15 @@ class AsterBot(Passivbot):
     def _order_cache_key(self, symbol: str, order_id: Any) -> tuple[str, str]:
         return symbol, str(order_id)
 
-    def _cache_order_details(self, symbol: str, order_id: Any, client_order_id: str = "", pb_order_type: str = "") -> None:
+    def _cache_order_details(
+        self,
+        symbol: str,
+        order_id: Any,
+        client_order_id: str = "",
+        pb_order_type: str = "",
+        reduce_only: Any = None,
+        position_side: Any = "",
+    ) -> None:
         if not symbol or order_id in (None, ""):
             return
         client_order_id = str(client_order_id or "")
@@ -131,10 +160,41 @@ class AsterBot(Passivbot):
         self._aster_order_detail_cache[self._order_cache_key(symbol, order_id)] = (
             client_order_id,
             pb_order_type,
+            reduce_only,
+            str(position_side or ""),
+            time.monotonic(),
         )
+        self._prune_order_detail_cache()
 
-    def _get_cached_order_details(self, symbol: str, order_id: Any) -> tuple[str, str]:
-        return self._aster_order_detail_cache.get(self._order_cache_key(symbol, order_id), ("", "unknown"))
+    def _get_cached_order_details(self, symbol: str, order_id: Any) -> tuple[str, str, Any, str]:
+        cached = self._aster_order_detail_cache.get(self._order_cache_key(symbol, order_id))
+        if cached is None:
+            return "", "unknown", None, ""
+        if len(cached) == 2:
+            return cached[0], cached[1], None, ""
+        return cached[0], cached[1], cached[2], cached[3]
+
+    def _prune_order_detail_cache(self) -> None:
+        overflow = len(self._aster_order_detail_cache) - self._aster_order_detail_cache_max
+        if overflow <= 0:
+            return
+        ordered_keys = sorted(
+            self._aster_order_detail_cache,
+            key=lambda key: (
+                self._aster_order_detail_cache[key][4]
+                if len(self._aster_order_detail_cache[key]) >= 5
+                else 0.0
+            ),
+        )
+        for key in ordered_keys[:overflow]:
+            self._aster_order_detail_cache.pop(key, None)
+
+    def _prune_ws_order_event_times(self) -> None:
+        overflow = len(self._ws_order_event_times) - self._ws_order_event_times_max
+        if overflow <= 0:
+            return
+        for key in list(self._ws_order_event_times)[:overflow]:
+            self._ws_order_event_times.pop(key, None)
 
     def _prune_ws_fill_events(self) -> None:
         if len(self._ws_fill_events_cache) <= self._ws_fill_events_max:
@@ -247,10 +307,7 @@ class AsterBot(Passivbot):
                 return _safe_float(account.get("totalWalletBalance"))
             for asset in assets:
                 if str(asset.get("asset") or "").upper() == self.quote:
-                    return _safe_float(
-                        asset.get("crossWalletBalance")
-                        or asset.get("walletBalance")
-                    )
+                    return _safe_float(_wallet_balance_value(asset))
             return 0.0
 
         # In Aster multi-assets mode, collateral is the sum of stable-asset wallet balances.
@@ -259,14 +316,11 @@ class AsterBot(Passivbot):
         total = 0.0
         for asset in assets:
             asset_name = str(asset.get("asset") or "").upper()
-            if asset_name not in {"USDT", "USDC", "USDF"}:
+            if asset_name not in ASTER_STABLE_ASSETS:
                 continue
             if not _safe_bool(asset.get("marginAvailable"), default=True):
                 continue
-            total += _safe_float(
-                asset.get("crossWalletBalance")
-                or asset.get("walletBalance")
-            )
+            total += _safe_float(_wallet_balance_value(asset))
         return total
 
     def _merge_balance_asset_rows(
@@ -330,6 +384,8 @@ class AsterBot(Passivbot):
             normalized["id"],
             normalized.get("clientOrderId") or "",
             custom_id_to_snake(str(normalized.get("clientOrderId") or "")) if normalized.get("clientOrderId") else "unknown",
+            normalized.get("reduceOnly"),
+            executed.get("positionSide") or (order or {}).get("position_side"),
         )
         return normalized
 
@@ -341,7 +397,7 @@ class AsterBot(Passivbot):
         if order_type == "market" and not self.live_value("market_orders_allowed"):
             return "market orders are disabled by config"
         min_qty = float(self.min_qtys.get(symbol, 0.0) or 0.0)
-        if min_qty and qty < min_qty:
+        if min_qty and qty < min_qty and not reduce_only:
             return f"qty {qty} below min_qty {min_qty}"
         # Exchanges allow reduce-only orders below MIN_NOTIONAL so a small residual position can
         # still be closed; only enforce min notional on opening orders.
@@ -372,6 +428,7 @@ class AsterBot(Passivbot):
 
     async def fetch_positions(self):
         if self._private_cache_is_fresh(self._ws_positions_cache_ts) and self._ws_positions_cache is not None:
+            await self._maybe_periodic_private_reconcile()
             return [dict(x) for x in self._ws_positions_cache]
         fetched = await self.cca.fetch_position_risk()
         positions = []
@@ -511,16 +568,30 @@ class AsterBot(Passivbot):
 
     def _replace_ws_open_order(self, order: dict) -> None:
         existing = self._ws_open_orders_cache or []
-        filtered = [elm for elm in existing if str(elm.get("id")) != str(order.get("id"))]
+        order_id = str(order.get("id"))
+        symbol = str(order.get("symbol") or "")
+        filtered = [
+            elm
+            for elm in existing
+            if not (
+                str(elm.get("id")) == order_id
+                and (not symbol or str(elm.get("symbol") or "") == symbol)
+            )
+        ]
         filtered.append(dict(order))
         self._set_ws_open_orders_cache(sorted(filtered, key=lambda x: x.get("timestamp", 0)))
 
-    def _remove_ws_open_order(self, order_id: Any) -> None:
+    def _remove_ws_open_order(self, order_id: Any, symbol: str = "") -> None:
         if self._ws_open_orders_cache is None:
             self._set_ws_open_orders_cache([])
             return
         filtered = [
-            elm for elm in self._ws_open_orders_cache if str(elm.get("id")) != str(order_id)
+            elm
+            for elm in self._ws_open_orders_cache
+            if not (
+                str(elm.get("id")) == str(order_id)
+                and (not symbol or str(elm.get("symbol") or "") == str(symbol))
+            )
         ]
         self._set_ws_open_orders_cache(filtered)
 
@@ -561,14 +632,21 @@ class AsterBot(Passivbot):
             "raw": [{"source": "aster_ws_order_trade_update", "data": dict(order_data)}],
         }
         self._ws_fill_events_cache[event_id] = dict(event)
-        self._cache_order_details(symbol, order_data.get("i"), client_order_id, event["pb_order_type"])
+        self._cache_order_details(
+            symbol,
+            order_data.get("i"),
+            client_order_id,
+            event["pb_order_type"],
+            order_data.get("R"),
+            order_data.get("ps"),
+        )
         self._prune_ws_fill_events()
         return event
 
     def _normalize_trade_to_fill_event(self, raw_trade: dict[str, Any], client_order_id: str = "", pb_order_type: str = "unknown") -> dict:
         raw_symbol = str(raw_trade.get("symbol") or "").upper()
         symbol = self._raw_symbol_to_symbol(raw_symbol, raw_trade)
-        trade_id = raw_trade.get("id") or raw_trade.get("tradeId")
+        trade_id = _first_present_value(raw_trade, "id", "tradeId")
         side = str(raw_trade.get("side") or "").lower()
         if not side:
             side = "buy" if _safe_bool(raw_trade.get("buyer"), default=False) else "sell"
@@ -603,14 +681,27 @@ class AsterBot(Passivbot):
             "raw": [{"source": "aster_user_trades", "data": dict(raw_trade)}],
         }
 
-    async def _reconcile_private_state(self) -> None:
+    async def _maybe_periodic_private_reconcile(self, *, force: bool = False) -> bool:
+        now_s = time.monotonic()
+        if not force and now_s - self._last_private_reconcile_s < self._private_reconcile_interval_s:
+            return False
+        async with self._private_reconcile_lock:
+            now_s = time.monotonic()
+            if not force and now_s - self._last_private_reconcile_s < self._private_reconcile_interval_s:
+                return False
+            reconciled = await self._reconcile_private_state()
+            if reconciled:
+                self._last_private_reconcile_s = time.monotonic()
+            return reconciled
+
+    async def _reconcile_private_state(self) -> bool:
         try:
             account = await self.cca.fetch_account()
             positions = await self.cca.fetch_position_risk()
             open_orders = await self.cca.fetch_open_orders()
         except Exception as exc:
             logging.warning("Aster REST reconciliation failed after WS reconnect: %s", exc)
-            return
+            return False
 
         self._merge_balance_asset_rows(
             account.get("assets", []) if isinstance(account, dict) else [],
@@ -643,15 +734,17 @@ class AsterBot(Passivbot):
         self._set_ws_open_orders_cache(normalized_orders)
 
         previous_balance = self.balance
-        self._ws_balance_cache_ts = 0.0
-        self._ws_balance_cache = None
-        balance = await self.fetch_balance()
+        balance = self._extract_account_collateral_balance(
+            account,
+            multi_assets_mode=await self._get_multi_assets_mode(),
+        )
         self._ws_balance_cache = balance
         self._ws_balance_cache_ts = time.monotonic()
         if previous_balance != balance:
             self.balance = balance
             await self.handle_balance_update(source="WS/REST reconcile")
         self.execution_scheduled = True
+        return True
 
     async def _handle_private_reconnect(self, exc: Exception, mode: str) -> None:
         self._health_ws_reconnects += 1
@@ -659,7 +752,7 @@ class AsterBot(Passivbot):
         self._ws_positions_cache_ts = 0.0
         self._ws_open_orders_cache_ts = 0.0
         logging.warning("Aster private WS reconnect (%s): %s", mode, exc)
-        await self._reconcile_private_state()
+        await self._maybe_periodic_private_reconcile(force=True)
 
     async def _handle_public_reconnect(self, exc: Exception) -> None:
         self._health_ws_reconnects += 1
@@ -697,38 +790,26 @@ class AsterBot(Passivbot):
             seen = False
             for balance in merged_balances:
                 asset = str(balance.get("a") or balance.get("asset") or "").upper()
-                if asset not in {"USDT", "USDC", "USDF"}:
+                if asset not in ASTER_STABLE_ASSETS:
                     continue
-                total += _safe_float(
-                    balance.get("wb")
-                    or balance.get("walletBalance")
-                    or balance.get("cw")
-                    or balance.get("crossWalletBalance")
-                )
+                if not _safe_bool(balance.get("marginAvailable"), default=True):
+                    continue
+                total += _safe_float(_wallet_balance_value(balance))
                 seen = True
             return total if seen else None
         for balance in merged_balances:
             asset = str(balance.get("a") or balance.get("asset") or "").upper()
             if asset != self.quote:
                 continue
-            return _safe_float(
-                balance.get("wb")
-                or balance.get("walletBalance")
-                or balance.get("cw")
-                or balance.get("crossWalletBalance")
-            )
+            return _safe_float(_wallet_balance_value(balance))
         return None
 
     async def _handle_private_ws_message(self, payload: dict[str, Any], mode: str) -> None:
         event_type = str(payload.get("e") or payload.get("eventType") or "")
         event_time = _safe_int(payload.get("E") or payload.get("eventTime") or payload.get("T"))
-        if event_type:
-            last_seen = self._ws_private_event_times.get(event_type, 0)
-            if event_time and event_time < last_seen:
-                return
-            if event_time:
-                self._ws_private_event_times[event_type] = event_time
-        self._ws_last_message_ms = utc_ms()
+        now_ms = utc_ms()
+        self._ws_private_last_message_ms = now_ms
+        self._ws_last_message_ms = now_ms
         if event_type == "ACCOUNT_UPDATE":
             account_data = payload.get("a", {}) if isinstance(payload.get("a"), dict) else {}
             balances = account_data.get("B", []) if isinstance(account_data.get("B"), list) else []
@@ -750,11 +831,13 @@ class AsterBot(Passivbot):
             raw_symbol = str(order_data.get("s") or "").upper()
             symbol = self._raw_symbol_to_symbol(raw_symbol, order_data)
             if order_id:
-                last_seen = self._ws_order_event_times.get(order_id, 0)
+                event_key = f"{raw_symbol or symbol}:{order_id}"
+                last_seen = self._ws_order_event_times.get(event_key, 0)
                 if event_time and event_time < last_seen:
                     return
                 if event_time:
-                    self._ws_order_event_times[order_id] = event_time
+                    self._ws_order_event_times[event_key] = event_time
+                    self._prune_ws_order_event_times()
             normalized_order = self._normalize_order_response(
                 {
                     "symbol": raw_symbol,
@@ -774,14 +857,13 @@ class AsterBot(Passivbot):
             if status in {"NEW", "PARTIALLY_FILLED"}:
                 self._replace_ws_open_order(normalized_order)
             elif order_id:
-                self._remove_ws_open_order(order_id)
+                self._remove_ws_open_order(order_id, symbol)
             fill_event = self._build_fill_event_from_ws_order(order_data, event_time)
             if fill_event is not None:
                 self.execution_scheduled = True
                 await self.maybe_capture_divergence_snapshot(
                     "fill_event",
                     extra={"fill_event": fill_event, "mode": mode},
-                    force=True,
                 )
             self.handle_order_update([normalized_order])
         elif event_type == "ACCOUNT_CONFIG_UPDATE":
@@ -812,9 +894,9 @@ class AsterBot(Passivbot):
             return
         if event_time:
             self._ws_ticker_event_times[symbol] = event_time
-        # Public bookTicker updates are a valid liveness signal even when the
-        # private user stream is quiet on an unchanged account.
-        self._ws_last_message_ms = utc_ms()
+        now_ms = utc_ms()
+        self._ws_public_last_message_ms = now_ms
+        self._ws_last_message_ms = now_ms
         bid = _safe_float(payload.get("b") or payload.get("bidPrice") or payload.get("bid"))
         ask = _safe_float(payload.get("a") or payload.get("askPrice") or payload.get("ask"))
         if bid < 0.0 or ask < 0.0:
@@ -831,23 +913,20 @@ class AsterBot(Passivbot):
         if not symbol_pool:
             return []
         per_symbol_limit = min(int(limit or 1000), 1000)
-        tasks = {
-            symbol: asyncio.create_task(
-                self.cca.fetch_user_trades(
+        trades: dict[str, dict] = {}
+        for symbol in symbol_pool:
+            if start_time is not None or end_time is not None:
+                fetched = await self.cca.fetch_user_trades_range(
                     symbol,
                     start_time=int(start_time) if start_time is not None else None,
                     end_time=int(end_time) if end_time is not None else None,
                     limit=per_symbol_limit,
                 )
-            )
-            for symbol in symbol_pool
-        }
-        trades: dict[str, dict] = {}
-        for symbol, task in tasks.items():
-            fetched = await task
+            else:
+                fetched = await self.cca.fetch_user_trades(symbol, limit=per_symbol_limit)
             for elm in fetched:
                 raw_symbol = str(elm.get("symbol") or self.symbol_ids.get(symbol) or "")
-                trade_id = elm.get("id") or elm.get("tradeId")
+                trade_id = _first_present_value(elm, "id", "tradeId")
                 if trade_id in (None, ""):
                     continue
                 pnl = _safe_float(
@@ -859,6 +938,16 @@ class AsterBot(Passivbot):
                 side = str(elm.get("side") or "").lower()
                 if not side:
                     side = "buy" if _safe_bool(elm.get("buyer"), default=False) else "sell"
+                raw_ps = str(elm.get("positionSide") or "").upper()
+                order_id = _first_present_value(elm, "orderId", "orderID")
+                if raw_ps in {"", "BOTH"} and pnl == 0.0 and order_id not in (None, ""):
+                    _, _, reduce_only, position_side_hint = await self._get_order_details_for_trade(symbol, order_id)
+                    if reduce_only is not None or position_side_hint:
+                        elm = dict(elm)
+                        if reduce_only is not None:
+                            elm["reduceOnly"] = reduce_only
+                        if position_side_hint:
+                            elm["positionSide"] = position_side_hint
                 normalized = {
                     "id": f"{raw_symbol}:{trade_id}",
                     "tradeId": trade_id,
@@ -876,12 +965,14 @@ class AsterBot(Passivbot):
                 trades[normalized["id"]] = normalized
         return sorted(trades.values(), key=lambda x: x["timestamp"])
 
-    async def _get_order_details_for_trade(self, symbol: str, order_id: Any) -> tuple[str, str]:
+    async def _get_order_details_for_trade(self, symbol: str, order_id: Any) -> tuple[str, str, Any, str]:
         cached = self._get_cached_order_details(symbol, order_id)
-        if cached[0] or cached[1] != "unknown":
+        if cached[0] or cached[1] != "unknown" or cached[2] is not None or cached[3]:
             return cached
         client_order_id = ""
         pb_order_type = "unknown"
+        reduce_only = None
+        position_side = ""
         try:
             records = await self.cca.fetch_all_orders(symbol, order_id=int(order_id), limit=1)
         except Exception:
@@ -892,34 +983,41 @@ class AsterBot(Passivbot):
                 info.get("clientOrderId") or info.get("origClientOrderId") or ""
             )
             pb_order_type = custom_id_to_snake(client_order_id) if client_order_id else "unknown"
-        self._cache_order_details(symbol, order_id, client_order_id, pb_order_type)
-        return client_order_id, pb_order_type
+            reduce_only = info.get("reduceOnly", info.get("reduce_only"))
+            position_side = str(info.get("positionSide") or "")
+        self._cache_order_details(symbol, order_id, client_order_id, pb_order_type, reduce_only, position_side)
+        return client_order_id, pb_order_type, reduce_only, position_side
 
     async def fetch_fill_events(self, start_time=None, end_time=None, limit=None):
         symbol_pool = self._build_trade_symbol_pool()
         if not symbol_pool:
             return []
         per_symbol_limit = min(int(limit or 1000), 1000)
-        tasks = {
-            symbol: asyncio.create_task(
-                self.cca.fetch_user_trades(
+        merged_events: dict[str, dict] = {}
+        for symbol in symbol_pool:
+            if start_time is not None or end_time is not None:
+                fetched = await self.cca.fetch_user_trades_range(
                     symbol,
                     start_time=int(start_time) if start_time is not None else None,
                     end_time=int(end_time) if end_time is not None else None,
                     limit=per_symbol_limit,
                 )
-            )
-            for symbol in symbol_pool
-        }
-        merged_events: dict[str, dict] = {}
-        for symbol, task in tasks.items():
-            fetched = await task
+            else:
+                fetched = await self.cca.fetch_user_trades(symbol, limit=per_symbol_limit)
             for raw_trade in fetched:
-                order_id = raw_trade.get("orderId") or raw_trade.get("orderID")
+                order_id = _first_present_value(raw_trade, "orderId", "orderID")
                 client_order_id = str(raw_trade.get("clientOrderId") or "")
                 pb_order_type = custom_id_to_snake(client_order_id) if client_order_id else "unknown"
+                reduce_only = raw_trade.get("reduceOnly", raw_trade.get("reduce_only"))
+                position_side_hint = str(raw_trade.get("positionSide") or "")
                 if order_id not in (None, "") and (not client_order_id or pb_order_type == "unknown"):
-                    client_order_id, pb_order_type = await self._get_order_details_for_trade(symbol, order_id)
+                    client_order_id, pb_order_type, reduce_only, position_side_hint = await self._get_order_details_for_trade(symbol, order_id)
+                if reduce_only is not None or position_side_hint:
+                    raw_trade = dict(raw_trade)
+                    if reduce_only is not None:
+                        raw_trade["reduceOnly"] = reduce_only
+                    if position_side_hint:
+                        raw_trade["positionSide"] = position_side_hint
                 event = self._normalize_trade_to_fill_event(
                     raw_trade,
                     client_order_id=client_order_id,
@@ -957,14 +1055,39 @@ class AsterBot(Passivbot):
         if validation_error:
             logging.warning("Aster order skipped: %s | %s", validation_error, normalized_order)
             return {}
-        created = await self.cca.create_order(
-            symbol=normalized_order["symbol"],
-            type=normalized_order.get("type", "limit"),
-            side=normalized_order["side"],
-            amount=qty,
-            price=float(normalized_order["price"]) if normalized_order.get("price") is not None else None,
-            params=self.get_order_execution_params(normalized_order),
-        )
+        params = self.get_order_execution_params(normalized_order)
+        try:
+            created = await self.cca.create_order(
+                symbol=normalized_order["symbol"],
+                type=normalized_order.get("type", "limit"),
+                side=normalized_order["side"],
+                amount=qty,
+                price=float(normalized_order["price"]) if normalized_order.get("price") is not None else None,
+                params=params,
+            )
+        except AsterExecutionStatusUnknown as exc:
+            client_order_id = str(params.get("newClientOrderId") or "")
+            if client_order_id:
+                try:
+                    fetched = await self.cca.fetch_order_status(
+                        normalized_order["symbol"],
+                        client_order_id=client_order_id,
+                    )
+                    if fetched:
+                        logging.warning(
+                            "Aster order status was unknown, recovered by clientOrderId %s",
+                            client_order_id,
+                        )
+                        return self._normalize_order_response(fetched, order=normalized_order)
+                except Exception as readback_exc:
+                    logging.warning("Aster order status readback failed after 503: %s", readback_exc)
+            logging.warning("Aster order status unknown after create; deferring retry: %s", exc)
+            self._ws_open_orders_cache_ts = 0.0
+            self.execution_scheduled = True
+            return {}
+        except (RateLimitExceeded, NetworkError) as exc:
+            logging.warning("Aster order create deferred after transient REST error: %s", exc)
+            return {}
         return self._normalize_order_response(created, order=normalized_order)
 
     async def execute_cancellation(self, order: dict) -> dict:
@@ -984,6 +1107,29 @@ class AsterBot(Passivbot):
                 )
                 return {}
             raise
+        except AsterExecutionStatusUnknown as exc:
+            try:
+                fetched = await self.cca.fetch_order_status(
+                    order.get("symbol"),
+                    order_id=int(order["id"]) if order.get("id") not in (None, "") else None,
+                    client_order_id=order.get("clientOrderId") or order.get("client_order_id"),
+                )
+                if fetched:
+                    logging.warning("Aster cancel status was unknown; recovered order status by REST")
+                    return self._normalize_order_response(fetched, order=order)
+            except AsterAPIError as readback_exc:
+                if readback_exc.code == -2011 or "unknown order" in str(readback_exc).lower():
+                    return {}
+                logging.warning("Aster cancel status readback failed after 503: %s", readback_exc)
+            except Exception as readback_exc:
+                logging.warning("Aster cancel status readback failed after 503: %s", readback_exc)
+            logging.warning("Aster cancel status unknown; deferring retry: %s", exc)
+            self._ws_open_orders_cache_ts = 0.0
+            self.execution_scheduled = True
+            return {}
+        except (RateLimitExceeded, NetworkError) as exc:
+            logging.warning("Aster order cancel deferred after transient REST error: %s", exc)
+            return {}
 
     def did_create_order(self, executed) -> bool:
         if not isinstance(executed, dict):
@@ -1072,7 +1218,30 @@ class AsterBot(Passivbot):
             logging.info("Aster multi-assets mode updated: %s", target_multi_assets)
         self._aster_multi_assets_mode = current_multi_assets
 
+    async def _refresh_max_leverage_from_brackets(self, symbols: list[str]) -> None:
+        missing = [symbol for symbol in symbols if int(self.max_leverage.get(symbol, 0) or 0) <= 0]
+        if not missing:
+            return
+        try:
+            brackets = await self.cca.fetch_leverage_brackets()
+        except Exception as exc:
+            logging.warning("Aster leverage bracket fetch failed; using exchange rejections as cap: %s", exc)
+            return
+        missing_set = set(missing)
+        for item in brackets:
+            raw_symbol = str(item.get("symbol") or "").upper()
+            symbol = self._raw_symbol_to_symbol(raw_symbol, item)
+            if symbol not in missing_set:
+                continue
+            leverage = _safe_int(item.get("initialLeverage"), default=0) or 0
+            bracket_rows = item.get("brackets") if isinstance(item.get("brackets"), list) else []
+            if not leverage and bracket_rows:
+                leverage = _safe_int(bracket_rows[0].get("initialLeverage"), default=0) or 0
+            if leverage > 0:
+                self.max_leverage[symbol] = int(leverage)
+
     async def update_exchange_config_by_symbols(self, symbols: list):
+        await self._refresh_max_leverage_from_brackets(symbols)
         for symbol in symbols:
             if symbol not in self.markets_dict:
                 continue

@@ -350,6 +350,11 @@ class HLCVManager:
             # ccxt reports incorrect fees for gateio perps. Assume VIP0
             mss["maker"] = mss["maker_fee"] = 0.0002
             mss["taker"] = mss["taker_fee"] = 0.0005
+        elif self.exchange == "aster":
+            # Aster exchangeInfo does not include account fee tiers. Assume base schedule.
+            quote = str(mss.get("quote") or mss.get("settle") or "").upper()
+            mss["maker"] = mss["maker_fee"] = 0.0
+            mss["taker"] = mss["taker_fee"] = 0.00005 if quote == "USD1" else 0.0004
         return mss
 
     def load_first_timestamp(self, coin: str):

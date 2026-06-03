@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import logging
 import math
 import time
 from dataclasses import dataclass
@@ -10,12 +11,17 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 import aiohttp
+from ccxt.base.errors import NetworkError, RateLimitExceeded
 
 
 ASTER_DEFAULT_BASE_URL = "https://fapi.asterdex.com"
 ASTER_DEFAULT_WS_URL = "wss://fstream.asterdex.com/ws"
 ASTER_RECV_WINDOW = 50_000
-ASTER_STABLE_ASSETS = {"USDT", "USDC", "USDF"}
+ASTER_STABLE_ASSETS = {"USDT", "USDC", "USDF", "USD1"}
+ASTER_USER_TRADES_WINDOW_MS = int(7 * 24 * 60 * 60 * 1000 * 0.999)
+ASTER_DEFAULT_TAKER_FEES = {"USD1": 0.00005}
+ASTER_DEFAULT_MAKER_FEE = 0.0
+ASTER_DEFAULT_TAKER_FEE = 0.0004
 
 ASTER_EXCHANGE_INFO_PATHS = ("/fapi/v3/exchangeInfo",)
 ASTER_KLINES_PATHS = ("/fapi/v3/klines",)
@@ -32,6 +38,8 @@ ASTER_ALL_OPEN_ORDERS_PATHS = ("/fapi/v3/allOpenOrders",)
 ASTER_BATCH_ORDERS_PATHS = ("/fapi/v3/batchOrders",)
 ASTER_USER_TRADES_PATHS = ("/fapi/v3/userTrades",)
 ASTER_LEVERAGE_PATHS = ("/fapi/v3/leverage",)
+ASTER_LEVERAGE_BRACKET_PATHS = ("/fapi/v3/leverageBracket",)
+ASTER_COMMISSION_RATE_PATHS = ("/fapi/v3/commissionRate",)
 ASTER_MARGIN_TYPE_PATHS = ("/fapi/v3/marginType",)
 ASTER_POSITION_MODE_PATHS = ("/fapi/v3/positionSide/dual",)
 ASTER_MULTI_ASSETS_MODE_PATHS = ("/fapi/v3/multiAssetsMargin",)
@@ -73,6 +81,10 @@ class AsterAPIError(RuntimeError):
         self.payload = payload
 
 
+class AsterExecutionStatusUnknown(NetworkError):
+    pass
+
+
 def _safe_float(value: Any, default: float = 0.0) -> float:
     if value in (None, ""):
         return float(default)
@@ -82,13 +94,13 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         return float(default)
 
 
-def _safe_int(value: Any, default: int = 0) -> int:
+def _safe_int(value: Any, default: Optional[int] = 0) -> Optional[int]:
     if value in (None, ""):
-        return int(default)
+        return default
     try:
         return int(float(value))
     except (TypeError, ValueError):
-        return int(default)
+        return default
 
 
 def _safe_bool(value: Any, default: bool = False) -> bool:
@@ -137,6 +149,14 @@ def _extract_filter(filters: list[dict], filter_type: str) -> dict[str, Any]:
         if entry.get("filterType") == filter_type:
             return entry
     return {}
+
+
+def _first_present_value(row: dict[str, Any], *fields: str) -> Any:
+    for field in fields:
+        value = row.get(field)
+        if value not in (None, ""):
+            return value
+    return None
 
 
 def _normalize_for_signature(value: Any) -> Any:
@@ -265,18 +285,21 @@ def translate_aster_symbol_info(symbol_info: dict[str, Any]) -> Optional[dict[st
     min_cost = _safe_float(
         min_notional_filter.get("notional") or min_notional_filter.get("minNotional")
     )
-    maker_fee = _safe_float(
-        symbol_info.get("makerCommissionRate")
-        or symbol_info.get("makerFeeRate")
-        or symbol_info.get("maker")
-        or 0.0002
+    maker_fee_value = _first_present_value(
+        symbol_info,
+        "makerCommissionRate",
+        "makerFeeRate",
+        "maker",
     )
-    taker_fee = _safe_float(
-        symbol_info.get("takerCommissionRate")
-        or symbol_info.get("takerFeeRate")
-        or symbol_info.get("taker")
-        or 0.0004
+    taker_fee_value = _first_present_value(
+        symbol_info,
+        "takerCommissionRate",
+        "takerFeeRate",
+        "taker",
     )
+    taker_default = ASTER_DEFAULT_TAKER_FEES.get(margin_asset) or ASTER_DEFAULT_TAKER_FEES.get(quote_asset) or ASTER_DEFAULT_TAKER_FEE
+    maker_fee = _safe_float(maker_fee_value, default=ASTER_DEFAULT_MAKER_FEE)
+    taker_fee = _safe_float(taker_fee_value, default=taker_default)
     max_leverage = _safe_int(
         symbol_info.get("maxLeverage")
         or symbol_info.get("max_leverage")
@@ -400,6 +423,27 @@ class AsterRestClient:
         self._private_request_lock = asyncio.Lock()
         self._last_nonce = 0
         self._last_timestamp_ms = 0
+        self._rate_limit_lock = asyncio.Lock()
+        self._rate_limit_block_until_s = 0.0
+        self._rate_limit_backoff_s = 1.0
+        self._used_weight_1m = 0
+        self._order_count_1m = 0
+        self._rate_header_seen_s = 0.0
+        self._route_weights: dict[str, int] = {
+            "/fapi/v3/account": 5,
+            "/fapi/v3/balance": 5,
+            "/fapi/v3/positionRisk": 5,
+            "/fapi/v3/openOrders": 1,
+            "/fapi/v3/openOrder": 1,
+            "/fapi/v3/order": 1,
+            "/fapi/v3/allOrders": 5,
+            "/fapi/v3/userTrades": 5,
+            "/fapi/v3/leverageBracket": 1,
+            "/fapi/v3/commissionRate": 20,
+            "/fapi/v3/klines": 1,
+            "/fapi/v3/ticker/bookTicker": 1,
+            "/fapi/v3/time": 1,
+        }
 
     async def ensure_session(self) -> aiohttp.ClientSession:
         if self.session is None or self.session.closed:
@@ -471,6 +515,112 @@ class AsterRestClient:
         trimmed["signature"] = signature
         return trimmed
 
+    @staticmethod
+    def _header_int(headers: Any, name: str) -> Optional[int]:
+        try:
+            value = headers.get(name)
+        except Exception:
+            return None
+        parsed = _safe_int(value, default=None)
+        return int(parsed) if parsed is not None else None
+
+    def _record_rate_headers(self, headers: Any) -> None:
+        used_weight = self._header_int(headers, "X-MBX-USED-WEIGHT-1M")
+        if used_weight is None:
+            used_weight = self._header_int(headers, "X-MBX-USED-WEIGHT-1m")
+        order_count = self._header_int(headers, "X-MBX-ORDER-COUNT-1M")
+        if order_count is None:
+            order_count = self._header_int(headers, "X-MBX-ORDER-COUNT-1m")
+        now_s = time.monotonic()
+        if used_weight is not None:
+            self._used_weight_1m = max(0, used_weight)
+            self._rate_header_seen_s = now_s
+        if order_count is not None:
+            self._order_count_1m = max(0, order_count)
+            self._rate_header_seen_s = now_s
+
+    def _route_weight(self, path: str) -> int:
+        return int(self._route_weights.get(path, 1))
+
+    async def _pace_request(self, path: str) -> None:
+        async with self._rate_limit_lock:
+            now_s = time.monotonic()
+            delay_s = max(0.0, self._rate_limit_block_until_s - now_s)
+            route_weight = self._route_weight(path)
+            if self._rate_header_seen_s and now_s - self._rate_header_seen_s < 60.0:
+                if (
+                    self._used_weight_1m + route_weight >= 2_160
+                    or self._order_count_1m >= 1_080
+                ):
+                    delay_s = max(delay_s, min(5.0, 60.0 - (now_s - self._rate_header_seen_s)))
+            if delay_s > 0.0:
+                await asyncio.sleep(delay_s)
+
+    def _note_rate_limit_error(self, headers: Any, *, banned: bool = False) -> None:
+        retry_after = self._header_int(headers, "Retry-After")
+        delay_s = float(retry_after) if retry_after is not None else self._rate_limit_backoff_s
+        if banned:
+            delay_s = max(delay_s, 60.0)
+        self._rate_limit_block_until_s = time.monotonic() + min(delay_s, 300.0)
+        self._rate_limit_backoff_s = min(max(self._rate_limit_backoff_s * 2.0, 1.0), 300.0)
+
+    def _reset_rate_limit_backoff(self) -> None:
+        self._rate_limit_backoff_s = 1.0
+
+    @staticmethod
+    def _error_message(
+        message: str,
+        *,
+        status: Optional[int],
+        code: Optional[int],
+        path: str,
+    ) -> str:
+        details = []
+        if status is not None:
+            details.append(f"status={status}")
+        if code is not None:
+            details.append(f"code={code}")
+        if path:
+            details.append(f"path={path}")
+        suffix = f" ({', '.join(details)})" if details else ""
+        return f"{message}{suffix}"
+
+    def _raise_classified_error(
+        self,
+        *,
+        status: int,
+        code: Optional[int],
+        message: str,
+        path: str,
+        payload: Any,
+        headers: Any,
+        method: str,
+    ) -> None:
+        msg = self._error_message(message or "Aster request failed", status=status, code=code, path=path)
+        if status in {429, 418}:
+            self._note_rate_limit_error(headers, banned=status == 418)
+            raise RateLimitExceeded(msg)
+        if code == -4225:
+            self._note_rate_limit_error(headers)
+            raise RateLimitExceeded(msg)
+        if status == 503:
+            if method.upper() in {"POST", "DELETE"} and path in {
+                *ASTER_ORDER_PATHS,
+                *ASTER_BATCH_ORDERS_PATHS,
+                *ASTER_ALL_OPEN_ORDERS_PATHS,
+            }:
+                raise AsterExecutionStatusUnknown(msg)
+            raise NetworkError(msg)
+        if status >= 500:
+            raise NetworkError(msg)
+        raise AsterAPIError(
+            message or f"Aster request failed with status {status}",
+            status=status,
+            code=code,
+            path=path,
+            payload=payload,
+        )
+
     async def _request_json(
         self,
         method: str,
@@ -482,34 +632,46 @@ class AsterRestClient:
     ) -> Any:
         session = await self.ensure_session()
         url = f"{self.base_url}{path}"
-        async with session.request(method, url, params=params, data=data, headers=headers) as response:
-            text = await response.text()
-            payload: Any
-            if text:
-                try:
-                    payload = json.loads(text)
-                except json.JSONDecodeError:
-                    payload = text
-            else:
-                payload = None
-            code, message = _extract_error_details(payload, fallback_text=text)
-            if response.status >= 400:
-                raise AsterAPIError(
-                    message or f"Aster request failed with status {response.status}",
-                    status=response.status,
-                    code=code,
-                    path=path,
-                    payload=payload,
-                )
-            if code is not None and code < 0:
-                raise AsterAPIError(
-                    message or f"Aster returned error code {code}",
-                    status=response.status,
-                    code=code,
-                    path=path,
-                    payload=payload,
-                )
-            return payload
+        await self._pace_request(path)
+        try:
+            async with session.request(method, url, params=params, data=data, headers=headers) as response:
+                text = await response.text()
+                payload: Any
+                if text:
+                    try:
+                        payload = json.loads(text)
+                    except json.JSONDecodeError:
+                        payload = text
+                else:
+                    payload = None
+                self._record_rate_headers(response.headers)
+                code, message = _extract_error_details(payload, fallback_text=text)
+                if response.status >= 400:
+                    self._raise_classified_error(
+                        status=response.status,
+                        code=code,
+                        message=message,
+                        path=path,
+                        payload=payload,
+                        headers=response.headers,
+                        method=method,
+                    )
+                if code is not None and code < 0:
+                    self._raise_classified_error(
+                        status=response.status,
+                        code=code,
+                        message=message or f"Aster returned error code {code}",
+                        path=path,
+                        payload=payload,
+                        headers=response.headers,
+                        method=method,
+                    )
+                self._reset_rate_limit_backoff()
+                return payload
+        except (AsterAPIError, RateLimitExceeded, NetworkError):
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            raise NetworkError(f"Aster network error path={path}: {exc}") from exc
 
     async def _request_json_with_fallback(
         self,
@@ -530,6 +692,8 @@ class AsterRestClient:
                     data=data,
                     headers=headers,
                 )
+            except (RateLimitExceeded, AsterExecutionStatusUnknown):
+                raise
             except Exception as exc:
                 last_error = exc
                 await asyncio.sleep(0)
@@ -596,6 +760,15 @@ class AsterRestClient:
             return _safe_int(payload.get("serverTime"))
         return None
 
+    async def _exchange_time_ms(self) -> int:
+        try:
+            server_time = await self.fetch_time()
+            if server_time is not None:
+                return int(server_time)
+        except Exception as exc:
+            logging.warning("Aster fetch_time failed; using local clock for range end_time: %s", exc)
+        return int(time.time() * 1000)
+
     async def fetch_account(self) -> dict[str, Any]:
         payload = await self._private_request_json("GET", ASTER_ACCOUNT_PATHS)
         extracted = _extract_payload(payload)
@@ -639,6 +812,21 @@ class AsterRestClient:
         extracted = _extract_payload(payload)
         return extracted if isinstance(extracted, dict) else {}
 
+    async def fetch_order_status(
+        self,
+        symbol: str,
+        order_id: Optional[int] = None,
+        client_order_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"symbol": passivbot_symbol_to_aster_symbol(symbol)}
+        if order_id is not None:
+            params["orderId"] = int(order_id)
+        if client_order_id:
+            params["origClientOrderId"] = client_order_id
+        payload = await self._private_request_json("GET", ASTER_ORDER_PATHS, params=params)
+        extracted = _extract_payload(payload)
+        return extracted if isinstance(extracted, dict) else {}
+
     async def fetch_all_orders(
         self,
         symbol: str,
@@ -659,6 +847,80 @@ class AsterRestClient:
         payload = await self._private_request_json("GET", ASTER_ALL_ORDERS_PATHS, params=params)
         extracted = _extract_payload(payload)
         return extracted if isinstance(extracted, list) else []
+
+    async def fetch_all_orders_range(
+        self,
+        symbol: str,
+        start_time: Optional[int] = None,
+        end_time: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        end_bound = int(end_time) if end_time is not None else await self._exchange_time_ms()
+        start_bound = (
+            int(start_time)
+            if start_time is not None
+            else max(0, end_bound - ASTER_USER_TRADES_WINDOW_MS)
+        )
+        page_limit = min(max(int(limit or 1000), 1), 1000)
+        cursor = start_bound
+        deduped: dict[str, dict[str, Any]] = {}
+        previous_request: Optional[tuple[int, int]] = None
+
+        while cursor <= end_bound:
+            window_end = min(end_bound, cursor + ASTER_USER_TRADES_WINDOW_MS)
+            request_key = (int(cursor), int(window_end))
+            if request_key == previous_request:
+                logging.warning(
+                    "Aster fetch_all_orders_range made no pagination progress for %s at %s-%s",
+                    symbol,
+                    cursor,
+                    window_end,
+                )
+                break
+            previous_request = request_key
+            batch = await self.fetch_all_orders(
+                symbol,
+                start_time=int(cursor),
+                end_time=int(window_end),
+                limit=page_limit,
+            )
+            for order in batch:
+                order_key = str(
+                    order.get("orderId")
+                    or order.get("clientOrderId")
+                    or order.get("origClientOrderId")
+                    or json.dumps(order, sort_keys=True, default=str)
+                )
+                deduped[order_key] = order
+            if len(batch) < page_limit:
+                cursor = int(window_end) + 1
+                continue
+            last_ts = max(
+                (
+                    _safe_int(order.get("time") or order.get("updateTime"), default=cursor)
+                    or cursor
+                    for order in batch
+                ),
+                default=cursor,
+            )
+            next_cursor = int(last_ts) + 1
+            if next_cursor <= cursor:
+                logging.warning(
+                    "Aster fetch_all_orders_range could not advance cursor for %s at %s-%s",
+                    symbol,
+                    cursor,
+                    window_end,
+                )
+                break
+            cursor = next_cursor
+
+        return sorted(
+            deduped.values(),
+            key=lambda x: (
+                _safe_int(x.get("time") or x.get("updateTime"), default=0) or 0,
+                _safe_int(x.get("orderId"), default=0) or 0,
+            ),
+        )
 
     async def fetch_user_trades(
         self,
@@ -681,6 +943,133 @@ class AsterRestClient:
         extracted = _extract_payload(payload)
         return extracted if isinstance(extracted, list) else []
 
+    async def fetch_user_trades_range(
+        self,
+        symbol: str,
+        start_time: Optional[int] = None,
+        end_time: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        end_bound = int(end_time) if end_time is not None else await self._exchange_time_ms()
+        start_bound = (
+            int(start_time)
+            if start_time is not None
+            else max(0, end_bound - ASTER_USER_TRADES_WINDOW_MS)
+        )
+        page_limit = min(max(int(limit or 1000), 1), 1000)
+        cursor = start_bound
+        deduped: dict[tuple[str, str], dict[str, Any]] = {}
+        previous_request: Optional[tuple[int, int]] = None
+
+        while cursor <= end_bound:
+            window_end = min(end_bound, cursor + ASTER_USER_TRADES_WINDOW_MS)
+            request_key = (int(cursor), int(window_end))
+            if request_key == previous_request:
+                logging.warning(
+                    "Aster fetch_user_trades_range made no pagination progress for %s at %s-%s",
+                    symbol,
+                    cursor,
+                    window_end,
+                )
+                break
+            previous_request = request_key
+            batch = await self.fetch_user_trades(
+                symbol,
+                start_time=int(cursor),
+                end_time=int(window_end),
+                limit=page_limit,
+            )
+            for trade in batch:
+                raw_symbol = str(trade.get("symbol") or passivbot_symbol_to_aster_symbol(symbol))
+                trade_id = _first_present_value(trade, "id", "tradeId")
+                if trade_id in (None, ""):
+                    continue
+                deduped[(raw_symbol, str(trade_id))] = trade
+            if len(batch) < page_limit:
+                cursor = int(window_end) + 1
+                continue
+            last_ts = max(
+                (
+                    _safe_int(trade.get("time") or trade.get("timestamp"), default=cursor)
+                    or cursor
+                    for trade in batch
+                ),
+                default=cursor,
+            )
+            if int(last_ts) <= cursor:
+                logging.warning(
+                    "Aster userTrades returned a full same-timestamp page for %s at %s; using fromId overflow fetch",
+                    symbol,
+                    cursor,
+                )
+                await self._fetch_same_timestamp_trade_overflow(
+                    symbol,
+                    batch=batch,
+                    window_start=int(cursor),
+                    window_end=int(window_end),
+                    limit=page_limit,
+                    deduped=deduped,
+                )
+                cursor = int(window_end) + 1
+                continue
+            cursor = int(last_ts) + 1
+
+        return sorted(
+            deduped.values(),
+            key=lambda x: (
+                _safe_int(x.get("time") or x.get("timestamp"), default=0) or 0,
+                _safe_int(x.get("id") or x.get("tradeId"), default=0) or 0,
+            ),
+        )
+
+    async def _fetch_same_timestamp_trade_overflow(
+        self,
+        symbol: str,
+        *,
+        batch: list[dict[str, Any]],
+        window_start: int,
+        window_end: int,
+        limit: int,
+        deduped: dict[tuple[str, str], dict[str, Any]],
+    ) -> None:
+        trade_ids = [
+            _safe_int(_first_present_value(trade, "id", "tradeId"), default=None)
+            for trade in batch
+        ]
+        trade_ids = [trade_id for trade_id in trade_ids if trade_id is not None]
+        if not trade_ids:
+            return
+        from_id = max(trade_ids) + 1
+        raw_symbol_default = passivbot_symbol_to_aster_symbol(symbol)
+        for _ in range(10):
+            overflow = await self.fetch_user_trades(
+                symbol,
+                from_id=from_id,
+                limit=limit,
+            )
+            if not overflow:
+                return
+            advanced = False
+            for trade in overflow:
+                ts = _safe_int(trade.get("time") or trade.get("timestamp"), default=None)
+                if ts is None:
+                    continue
+                if ts < window_start:
+                    continue
+                if ts > window_end:
+                    return
+                raw_symbol = str(trade.get("symbol") or raw_symbol_default)
+                trade_id = _first_present_value(trade, "id", "tradeId")
+                if trade_id in (None, ""):
+                    continue
+                deduped[(raw_symbol, str(trade_id))] = trade
+                parsed_id = _safe_int(trade_id, default=None)
+                if parsed_id is not None and parsed_id >= from_id:
+                    from_id = parsed_id + 1
+                    advanced = True
+            if len(overflow) < limit or not advanced:
+                return
+
     async def fetch_book_ticker(self, symbol: Optional[str] = None) -> list[dict[str, Any]]:
         params = {}
         if symbol:
@@ -690,6 +1079,26 @@ class AsterRestClient:
         if isinstance(extracted, dict):
             return [extracted]
         return extracted if isinstance(extracted, list) else []
+
+    async def fetch_tickers(self) -> dict[str, dict[str, float]]:
+        tickers: dict[str, dict[str, float]] = {}
+        for row in await self.fetch_book_ticker():
+            raw_symbol = str(row.get("symbol") or "")
+            symbol = (
+                self.markets.get(raw_symbol, {}).get("symbol")
+                if raw_symbol in self.markets
+                else aster_symbol_to_passivbot_symbol(raw_symbol)
+            )
+            if not symbol:
+                continue
+            bid = _safe_float(row.get("bidPrice") or row.get("bid"))
+            ask = _safe_float(row.get("askPrice") or row.get("ask"))
+            tickers[symbol] = {
+                "bid": bid,
+                "ask": ask,
+                "last": (bid + ask) / 2 if bid and ask else bid or ask,
+            }
+        return tickers
 
     async def fetch_klines(
         self,
@@ -702,7 +1111,7 @@ class AsterRestClient:
         params: dict[str, Any] = {
             "symbol": passivbot_symbol_to_aster_symbol(symbol),
             "interval": interval,
-            "limit": int(limit or 1500),
+            "limit": min(int(limit or 1500), 1500),
         }
         if start_time is not None:
             params["startTime"] = int(start_time)
@@ -828,6 +1237,24 @@ class AsterRestClient:
             "leverage": int(leverage),
         }
         payload = await self._private_request_json("POST", ASTER_LEVERAGE_PATHS, params=params)
+        extracted = _extract_payload(payload)
+        return extracted if isinstance(extracted, dict) else {}
+
+    async def fetch_leverage_brackets(self, symbol: Optional[str] = None) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {}
+        if symbol:
+            params["symbol"] = passivbot_symbol_to_aster_symbol(symbol)
+        payload = await self._private_request_json("GET", ASTER_LEVERAGE_BRACKET_PATHS, params=params)
+        extracted = _extract_payload(payload)
+        if isinstance(extracted, list):
+            return extracted
+        if isinstance(extracted, dict):
+            return [extracted]
+        return []
+
+    async def fetch_commission_rate(self, symbol: str) -> dict[str, Any]:
+        params = {"symbol": passivbot_symbol_to_aster_symbol(symbol)}
+        payload = await self._private_request_json("GET", ASTER_COMMISSION_RATE_PATHS, params=params)
         extracted = _extract_payload(payload)
         return extracted if isinstance(extracted, dict) else {}
 
